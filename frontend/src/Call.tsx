@@ -63,6 +63,7 @@ export default function Call({ client, join }: CallProps) {
   const [joined, setJoined] = useState(false);
   const [audioMuted, setAudioMuted] = useState(true);
   const [left, setLeft] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'join' | 'hang-up' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const handleRef = useRef<ElementCallHandle>(null);
 
@@ -105,28 +106,34 @@ export default function Call({ client, join }: CallProps) {
 
   async function handleJoin(): Promise<void> {
     const handle = handleRef.current;
-    if (handle === null) {
+    if (handle === null || pendingAction !== null) {
       return;
     }
+    setPendingAction('join');
     setActionError(null);
     try {
       await handle.join({ audioInput: null, videoInput: null });
       setJoined(true);
     } catch {
       setActionError('Could not join the call.');
+    } finally {
+      setPendingAction(null);
     }
   }
 
   async function handleHangUp(): Promise<void> {
     const handle = handleRef.current;
-    if (handle === null) {
+    if (handle === null || pendingAction !== null) {
       return;
     }
+    setPendingAction('hang-up');
     setActionError(null);
     try {
       await handle.hangUp();
     } catch {
       setActionError('Could not leave the call.');
+    } finally {
+      setPendingAction(null);
     }
   }
 
@@ -174,7 +181,7 @@ export default function Call({ client, join }: CallProps) {
         <button
           type="button"
           onClick={() => void handleJoin()}
-          disabled={joined}
+          disabled={joined || pendingAction !== null}
           data-testid="join-call-button"
         >
           Join call
@@ -182,7 +189,7 @@ export default function Call({ client, join }: CallProps) {
         <button
           type="button"
           onClick={() => void handleHangUp()}
-          disabled={!joined}
+          disabled={!joined || pendingAction !== null}
           data-testid="leave-call-button"
         >
           Leave call
