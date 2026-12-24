@@ -210,7 +210,7 @@ namespaces:
 `.github/workflows/ci.yml` runs on pushes to `main` and `feat/**`, tags `v*`,
 pull requests to `main`, and manual dispatches:
 
-- `rust`: Rust `1.85` with `cargo fmt --check`, `cargo clippy --all-targets --
+- `rust`: Rust `1.88` with `cargo fmt --check`, `cargo clippy --all-targets --
   -D warnings`, `cargo test`, and `cargo check --release` on Ubuntu.
 - `frontend`: Node 22, pnpm via corepack, `pnpm install --frozen-lockfile`,
   `pnpm vitest run`, `pnpm tsc --noEmit`, and `pnpm build`.

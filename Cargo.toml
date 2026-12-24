@@ -2,7 +2,7 @@
 name = "guestcall"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Matrix appservice granting guest access to Element Call voice rooms"
 publish = false
 
