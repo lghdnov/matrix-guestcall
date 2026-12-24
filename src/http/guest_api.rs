@@ -115,9 +115,15 @@ async fn join(
 
 async fn get_session(
     State(state): State<GuestApiState>,
+    ClientAddress(connect_addr): ClientAddress,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    let ip = client_ip(&headers, connect_addr);
+    if !state.limiter.check(&ip) {
+        tracing::info!("session rate limit exceeded");
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
     let Some(link_token) = query_link_token(raw_query.as_deref()) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid request");
     };
@@ -370,9 +376,14 @@ mod tests {
     }
 
     fn session_request(token: &str, cookie: Option<&str>) -> Request<Body> {
+        session_request_from(token, cookie, CLIENT_IP)
+    }
+
+    fn session_request_from(token: &str, cookie: Option<&str>, ip: &str) -> Request<Body> {
         let mut builder = Request::builder()
             .method("GET")
-            .uri(format!("/api/session?link_token={token}"));
+            .uri(format!("/api/session?link_token={token}"))
+            .header("x-forwarded-for", ip);
         if let Some(cookie) = cookie {
             builder = builder.header(COOKIE, cookie);
         }
@@ -603,6 +614,33 @@ mod tests {
         assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second_body, json!({"error": "rate limit exceeded"}));
         assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 6);
+        assert_eq!(other_ip.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn should_rate_limit_session() {
+        // Arrange
+        let fx = Fixture::with_rate_limit(1).await;
+        fx.insert_link(LINK_TOKEN, 5).await;
+        let cookie = format!("gc_session={SESSION}");
+
+        // Act
+        let (first_status, _, _) =
+            send(&fx.router, session_request(LINK_TOKEN, Some(&cookie))).await;
+        let calls_after_first = fx.homeserver.calls().await.len();
+        let (second_status, _, second_body) =
+            send(&fx.router, session_request(LINK_TOKEN, Some(&cookie))).await;
+        let other_ip = send(
+            &fx.router,
+            session_request_from(LINK_TOKEN, Some(&cookie), OTHER_IP),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second_body, json!({"error": "rate limit exceeded"}));
+        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 2);
         assert_eq!(other_ip.0, StatusCode::OK);
     }
 
