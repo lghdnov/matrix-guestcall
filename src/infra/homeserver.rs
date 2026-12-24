@@ -1,0 +1,1032 @@
+//! Tuwunel homeserver adapter implementing [`HomeserverPort`].
+//!
+//! Wire shapes follow the appservice spike findings
+//! (`docs/superpowers/specs/2026-12-24-tuwunel-spike-findings.md`): requests
+//! authenticated with the appservice token use `Authorization: Bearer
+//! <as_token>` and act as the bot unless `?user_id=<mxid>` impersonates a
+//! namespaced user. Tuwunel v1.9.0 cannot deactivate a virtual user with the
+//! appservice token, so deactivation authenticates with the guest's own access
+//! token and a password UIAA block.
+//!
+//! Secrets (the appservice token, guest passwords and guest access tokens) are
+//! placed only in request headers or bodies; they never appear in logs or
+//! error messages.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::Method;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::app::ports::{HomeserverError, HomeserverPort};
+use crate::domain::call::{Membership, RoomCallState};
+use crate::domain::guest::GuestPassword;
+use crate::domain::ids::{AccessToken, GuestLocalpart, MatrixUserId, RoomId};
+
+const CLIENT_API_PREFIX: &str = "/_matrix/client/v3";
+const APPLICATION_SERVICE_LOGIN_TYPE: &str = "m.login.application_service";
+const CALL_MEMBER_STATE_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+const POWER_LEVELS_STATE_EVENT_TYPE: &str = "m.room.power_levels";
+const DEFAULT_USERS_DEFAULT_POWER_LEVEL: i64 = 0;
+const DEFAULT_INVITE_POWER_LEVEL: i64 = 50;
+
+/// Adapter for a Tuwunel homeserver over the Matrix client-server API.
+///
+/// Cloning shares the underlying [`reqwest::Client`] connection pool.
+#[derive(Clone)]
+pub struct TuwunelHomeserver {
+    client: reqwest::Client,
+    base_url: String,
+    as_token: String,
+    bot_user: MatrixUserId,
+}
+
+impl fmt::Debug for TuwunelHomeserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TuwunelHomeserver")
+            .field("base_url", &self.base_url)
+            .field("as_token", &"REDACTED")
+            .field("bot_user", &self.bot_user)
+            .finish()
+    }
+}
+
+impl TuwunelHomeserver {
+    /// Creates the adapter.
+    ///
+    /// `base_url` is the homeserver root such as `http://localhost:6167`;
+    /// trailing slashes are trimmed. `as_token` authenticates the appservice
+    /// and `bot_user` is the sender used for default appservice-authenticated
+    /// requests.
+    pub fn new(base_url: impl Into<String>, as_token: String, bot_user: MatrixUserId) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            as_token,
+            bot_user,
+        }
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> Result<String, HomeserverError> {
+        let mut builder = self
+            .client
+            .request(method, self.api_url(path))
+            .bearer_auth(bearer);
+        if !query.is_empty() {
+            builder = builder.query(query);
+        }
+        if let Some(body) = body {
+            builder = builder.json(body);
+        }
+
+        let response = builder.send().await.map_err(transport_error)?;
+        let status = response.status();
+        let body = response.text().await.map_err(transport_error)?;
+        if !status.is_success() {
+            return Err(HomeserverError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(body)
+    }
+
+    async fn request_as_bot(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<String, HomeserverError> {
+        self.request(method, path, query, &self.as_token, body)
+            .await
+    }
+
+    fn api_url(&self, path: &str) -> String {
+        format!("{}{CLIENT_API_PREFIX}{path}", self.base_url)
+    }
+
+    fn room_path(room: &RoomId, suffix: &str) -> String {
+        format!("/rooms/{}/{suffix}", room.as_str())
+    }
+
+    fn room_state_path(room: &RoomId, event_type: &str) -> String {
+        format!("/rooms/{}/state/{event_type}", room.as_str())
+    }
+
+    async fn power_levels_content(&self, room: &RoomId) -> Result<Value, HomeserverError> {
+        let path = Self::room_state_path(room, POWER_LEVELS_STATE_EVENT_TYPE);
+        let body = self.request_as_bot(Method::GET, &path, &[], None).await?;
+        parse_json(&body, "power levels")
+    }
+}
+
+#[async_trait]
+impl HomeserverPort for TuwunelHomeserver {
+    async fn user_power_level(
+        &self,
+        room: &RoomId,
+        user: &MatrixUserId,
+    ) -> Result<i64, HomeserverError> {
+        let content = self.power_levels_content(room).await?;
+        Ok(effective_power_level(&content, user))
+    }
+
+    async fn bot_can_invite(&self, room: &RoomId) -> Result<bool, HomeserverError> {
+        let content = self.power_levels_content(room).await?;
+        let bot_level = effective_power_level(&content, &self.bot_user);
+        let invite_level = content
+            .get("invite")
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_INVITE_POWER_LEVEL);
+        Ok(bot_level >= invite_level)
+    }
+
+    async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
+        let path = Self::room_state_path(room, CALL_MEMBER_STATE_EVENT_TYPE);
+        let body = self.request_as_bot(Method::GET, &path, &[], None).await?;
+        let content = parse_json(&body, "call member state")?;
+        Ok(RoomCallState {
+            memberships: parse_memberships(&content, Utc::now()),
+        })
+    }
+
+    async fn register_user(
+        &self,
+        localpart: &GuestLocalpart,
+        password: &GuestPassword,
+    ) -> Result<MatrixUserId, HomeserverError> {
+        let body = json!({
+            "username": localpart.as_str(),
+            "password": password.expose_secret(),
+            "type": APPLICATION_SERVICE_LOGIN_TYPE,
+            "inhibit_login": true,
+        });
+        let response = self
+            .request_as_bot(Method::POST, "/register", &[("kind", "user")], Some(&body))
+            .await?;
+        let parsed = parse_json(&response, "register")?;
+        let user_id = required_str(&parsed, "user_id", "register")?;
+        MatrixUserId::parse(user_id).map_err(|_| {
+            HomeserverError::Transport(format!("invalid user_id in register response: {user_id:?}"))
+        })
+    }
+
+    async fn invite(&self, room: &RoomId, user: &MatrixUserId) -> Result<(), HomeserverError> {
+        let body = json!({"user_id": user.as_str()});
+        let path = Self::room_path(room, "invite");
+        self.request_as_bot(Method::POST, &path, &[], Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    async fn join(&self, room: &RoomId, user: &MatrixUserId) -> Result<(), HomeserverError> {
+        let path = Self::room_path(room, "join");
+        self.request_as_bot(
+            Method::POST,
+            &path,
+            &[("user_id", user.as_str())],
+            Some(&json!({})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn ensure_power_level(
+        &self,
+        room: &RoomId,
+        user: &MatrixUserId,
+        min_pl: i64,
+    ) -> Result<(), HomeserverError> {
+        let mut content = self.power_levels_content(room).await?;
+        if effective_power_level(&content, user) >= min_pl {
+            return Ok(());
+        }
+
+        let root = content.as_object_mut().ok_or_else(|| {
+            HomeserverError::Transport("power levels content is not a JSON object".to_owned())
+        })?;
+        let users = root.entry("users").or_insert_with(|| json!({}));
+        let users = users.as_object_mut().ok_or_else(|| {
+            HomeserverError::Transport("power levels users field is not a JSON object".to_owned())
+        })?;
+        users.insert(user.as_str().to_owned(), json!(min_pl));
+
+        let path = Self::room_state_path(room, POWER_LEVELS_STATE_EVENT_TYPE);
+        self.request_as_bot(Method::PUT, &path, &[], Some(&content))
+            .await?;
+        Ok(())
+    }
+
+    async fn login(&self, user: &MatrixUserId) -> Result<AccessToken, HomeserverError> {
+        let body = json!({
+            "type": APPLICATION_SERVICE_LOGIN_TYPE,
+            "identifier": {
+                "type": "m.id.user",
+                "user": user.as_str(),
+            },
+        });
+        let response = self
+            .request_as_bot(Method::POST, "/login", &[], Some(&body))
+            .await?;
+        let parsed = parse_json(&response, "login")?;
+        let token = required_str(&parsed, "access_token", "login")?;
+        AccessToken::parse(token).map_err(|_| {
+            HomeserverError::Transport(
+                "login response contained an invalid access token".to_owned(),
+            )
+        })
+    }
+
+    async fn deactivate(
+        &self,
+        user: &MatrixUserId,
+        token: &AccessToken,
+        password: &GuestPassword,
+    ) -> Result<(), HomeserverError> {
+        let body = json!({
+            "auth": {
+                "type": "m.login.password",
+                "identifier": {
+                    "type": "m.id.user",
+                    "user": user.as_str(),
+                },
+                "password": password.expose_secret(),
+            },
+        });
+        self.request(
+            Method::POST,
+            "/account/deactivate",
+            &[],
+            token.as_str(),
+            Some(&body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn whoami(&self, token: &AccessToken) -> Result<MatrixUserId, HomeserverError> {
+        let response = self
+            .request(Method::GET, "/account/whoami", &[], token.as_str(), None)
+            .await?;
+        let parsed = parse_json(&response, "whoami")?;
+        let user_id = required_str(&parsed, "user_id", "whoami")?;
+        MatrixUserId::parse(user_id).map_err(|_| {
+            HomeserverError::Transport(format!("invalid user_id in whoami response: {user_id:?}"))
+        })
+    }
+
+    async fn send_text(&self, room: &RoomId, body: &str) -> Result<(), HomeserverError> {
+        let txn_id = Uuid::new_v4();
+        let path = Self::room_path(room, &format!("send/m.room.message/{txn_id}"));
+        let payload = json!({"msgtype": "m.text", "body": body});
+        self.request_as_bot(Method::PUT, &path, &[], Some(&payload))
+            .await?;
+        Ok(())
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> HomeserverError {
+    HomeserverError::Transport(error.without_url().to_string())
+}
+
+fn parse_json(body: &str, context: &str) -> Result<Value, HomeserverError> {
+    serde_json::from_str(body).map_err(|error| {
+        HomeserverError::Transport(format!("invalid JSON in {context} response: {error}"))
+    })
+}
+
+fn required_str<'a>(
+    value: &'a Value,
+    field: &str,
+    context: &str,
+) -> Result<&'a str, HomeserverError> {
+    value.get(field).and_then(Value::as_str).ok_or_else(|| {
+        HomeserverError::Transport(format!(
+            "missing string field `{field}` in {context} response"
+        ))
+    })
+}
+
+fn effective_power_level(content: &Value, user: &MatrixUserId) -> i64 {
+    content
+        .get("users")
+        .and_then(|users| users.get(user.as_str()))
+        .and_then(Value::as_i64)
+        .or_else(|| content.get("users_default").and_then(Value::as_i64))
+        .unwrap_or(DEFAULT_USERS_DEFAULT_POWER_LEVEL)
+}
+
+fn parse_memberships(content: &Value, now: DateTime<Utc>) -> Vec<Membership> {
+    let Some(entries) = content.as_object() else {
+        return Vec::new();
+    };
+    let mut memberships = Vec::new();
+    for member in entries.values() {
+        match member {
+            Value::Array(items) => {
+                for item in items {
+                    push_if_current(parse_membership(item), now, &mut memberships);
+                }
+            }
+            Value::Object(_) => {
+                push_if_current(parse_membership(member), now, &mut memberships);
+            }
+            _ => {}
+        }
+    }
+    memberships
+}
+
+fn parse_membership(value: &Value) -> Option<Membership> {
+    let object = value.as_object()?;
+    match object.get("expires") {
+        None | Some(Value::Null) => Some(Membership { expires: None }),
+        Some(Value::Number(number)) => {
+            let expires = DateTime::from_timestamp_millis(number.as_i64()?)?;
+            Some(Membership {
+                expires: Some(expires),
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+fn push_if_current(membership: Option<Membership>, now: DateTime<Utc>, out: &mut Vec<Membership>) {
+    let Some(membership) = membership else {
+        return;
+    };
+    if membership.expires.is_none_or(|expires| expires > now) {
+        out.push(membership);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    use wiremock::matchers::{
+        bearer_token, body_json, method, path, path_regex, query_param, query_param_is_missing,
+    };
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::app::ports::{HomeserverError, HomeserverPort};
+    use crate::domain::guest::GuestPassword;
+    use crate::domain::ids::{AccessToken, GuestLocalpart, MatrixUserId, RoomId};
+
+    const AS_TOKEN: &str = "as-secret-token";
+    const BOT_USER: &str = "@guestcall:example.com";
+    const ROOM: &str = "!room:example.com";
+    const GUEST_USER: &str = "@guest_0123456789abcdef:example.com";
+    const GUEST_LOCALPART: &str = "guest_0123456789abcdef";
+    const CALL_MEMBER_STATE_PATH: &str =
+        "/_matrix/client/v3/rooms/!room:example.com/state/org.matrix.msc3401.call.member";
+
+    fn homeserver(server: &MockServer) -> TuwunelHomeserver {
+        TuwunelHomeserver::new(
+            server.uri(),
+            AS_TOKEN.to_owned(),
+            MatrixUserId::parse(BOT_USER).expect("bot user should parse"),
+        )
+    }
+
+    fn guest_user() -> MatrixUserId {
+        MatrixUserId::parse(GUEST_USER).expect("guest user should parse")
+    }
+
+    fn room() -> RoomId {
+        RoomId::parse(ROOM).expect("room id should parse")
+    }
+
+    fn power_levels_path(room: &RoomId) -> String {
+        format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.power_levels",
+            room.as_str()
+        )
+    }
+
+    #[tokio::test]
+    async fn should_register_user_with_as_token() {
+        let server = MockServer::start().await;
+        let localpart = GuestLocalpart::parse(GUEST_LOCALPART).expect("localpart should parse");
+        let password = GuestPassword::new("guest-password");
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/register"))
+            .and(query_param("kind", "user"))
+            .and(bearer_token(AS_TOKEN))
+            .and(body_json(json!({
+                "username": GUEST_LOCALPART,
+                "password": "guest-password",
+                "type": "m.login.application_service",
+                "inhibit_login": true,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"user_id": GUEST_USER})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let registered = hs
+            .register_user(&localpart, &password)
+            .await
+            .expect("register should succeed");
+
+        assert_eq!(registered, guest_user());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_login_via_application_service_flow() {
+        let server = MockServer::start().await;
+        let user = guest_user();
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/login"))
+            .and(bearer_token(AS_TOKEN))
+            .and(body_json(json!({
+                "type": "m.login.application_service",
+                "identifier": {
+                    "type": "m.id.user",
+                    "user": GUEST_USER,
+                },
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id": GUEST_USER,
+                "access_token": "guest-access-token",
+                "home_server": "example.com",
+                "device_id": "GUESTDEVICE",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let token = hs.login(&user).await.expect("login should succeed");
+
+        assert_eq!(token.as_str(), "guest-access-token");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_join_as_impersonated_user() {
+        let server = MockServer::start().await;
+        let user = guest_user();
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/rooms/!room:example.com/join"))
+            .and(query_param("user_id", GUEST_USER))
+            .and(bearer_token(AS_TOKEN))
+            .and(body_json(json!({})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"room_id": ROOM})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.join(&room(), &user).await.expect("join should succeed");
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_read_call_member_state() {
+        let server = MockServer::start().await;
+        let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
+        let past_ms = (Utc::now() - Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@host:example.com": [
+                    {
+                        "application": "m.call",
+                        "call_id": "call-1",
+                        "device_id": "HOSTDEVICE",
+                        "expires": future_ms,
+                        "membership": "join",
+                    },
+                    {
+                        "application": "m.call",
+                        "call_id": "call-1",
+                        "device_id": "OLDDEVICE",
+                        "expires": past_ms,
+                        "membership": "leave",
+                    },
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("call state should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert_eq!(
+            state.memberships[0].expires,
+            DateTime::from_timestamp_millis(future_ms)
+        );
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_parse_call_member_state_defensively() {
+        let server = MockServer::start().await;
+        let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@host:example.com": {
+                    "application": "m.call",
+                    "call_id": "call-1",
+                    "device_id": "HOSTDEVICE",
+                    "expires": future_ms,
+                },
+                "@guest_other:example.com": [
+                    {"application": "m.call", "device_id": "GUESTDEVICE"},
+                ],
+                "@junk_string:example.com": "not-a-membership",
+                "@junk_array:example.com": [
+                    null,
+                    42,
+                    {"expires": "tomorrow"},
+                    {"expires": future_ms},
+                    [],
+                ],
+                "@junk_object:example.com": {"expires": {"bad": true}},
+                "@junk_expired:example.com": [
+                    {"expires": 1},
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("unknown shapes should be skipped, not rejected");
+
+        assert_eq!(state.memberships.len(), 3);
+        assert!(state.memberships.iter().any(|m| m.expires.is_none()));
+        assert!(
+            state
+                .memberships
+                .iter()
+                .all(|m| m.expires.is_none_or(|expires| expires > Utc::now()))
+        );
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_treat_empty_call_state_as_inactive() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("empty call state should parse");
+
+        assert!(state.memberships.is_empty());
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_skip_non_object_call_state_body() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("unexpected body shape should yield empty state");
+
+        assert!(state.memberships.is_empty());
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_detect_invite_right_from_power_levels() {
+        let server = MockServer::start().await;
+        let denied_room = RoomId::parse("!denied:example.com").expect("room id should parse");
+        let allowed_room = RoomId::parse("!allowed:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&denied_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+                "users_default": 0,
+                "invite": 50,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&allowed_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {
+                    "@host:example.com": 100,
+                    "@guestcall:example.com": 50,
+                },
+                "users_default": 0,
+                "invite": 50,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert!(
+            !hs.bot_can_invite(&denied_room)
+                .await
+                .expect("power levels should parse")
+        );
+        assert!(
+            hs.bot_can_invite(&allowed_room)
+                .await
+                .expect("power levels should parse")
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_apply_power_level_defaults() {
+        let server = MockServer::start().await;
+        let explicit_room = RoomId::parse("!explicit:example.com").expect("room id should parse");
+        let default_room = RoomId::parse("!defaults:example.com").expect("room id should parse");
+        let host = MatrixUserId::parse("@host:example.com").expect("user id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&explicit_room)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 75},
+                "users_default": 20,
+                "invite": 50,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&default_room)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@guestcall:example.com": 50},
+            })))
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.user_power_level(&explicit_room, &host)
+                .await
+                .expect("power level should parse"),
+            75
+        );
+        assert_eq!(
+            hs.user_power_level(&explicit_room, &guest_user())
+                .await
+                .expect("power level should parse"),
+            20
+        );
+        assert_eq!(
+            hs.user_power_level(&default_room, &guest_user())
+                .await
+                .expect("power level should parse"),
+            0
+        );
+        assert!(
+            hs.bot_can_invite(&default_room)
+                .await
+                .expect("power levels should parse")
+        );
+    }
+
+    #[tokio::test]
+    async fn should_raise_power_level_and_preserve_other_levels() {
+        let server = MockServer::start().await;
+        let guest = guest_user();
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {
+                    "@host:example.com": 100,
+                    "@guestcall:example.com": 50,
+                },
+                "users_default": 0,
+                "invite": 50,
+                "state_default": 50,
+                "events": {"org.matrix.msc3401.call.member": 50},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .and(body_json(json!({
+                "users": {
+                    "@host:example.com": 100,
+                    "@guestcall:example.com": 50,
+                    "@guest_0123456789abcdef:example.com": 50,
+                },
+                "users_default": 0,
+                "invite": 50,
+                "state_default": 50,
+                "events": {"org.matrix.msc3401.call.member": 50},
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"event_id": "$power-levels"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.ensure_power_level(&room(), &guest, 50)
+            .await
+            .expect("raising power level should succeed");
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_skip_power_level_update_when_already_sufficient() {
+        let server = MockServer::start().await;
+        let guest = guest_user();
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@guest_0123456789abcdef:example.com": 50},
+                "users_default": 0,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.ensure_power_level(&room(), &guest, 50)
+            .await
+            .expect("sufficient power level should be a no-op");
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("requests should be recorded");
+        assert_eq!(requests.len(), 1, "no state PUT should be sent");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_surface_forbidden_power_level_update_as_api_error() {
+        let server = MockServer::start().await;
+        let guest = guest_user();
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {},
+                "users_default": 0,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(power_levels_path(&room())))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "M_FORBIDDEN: sender does not have enough power to change power levels",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let error = hs
+            .ensure_power_level(&room(), &guest, 50)
+            .await
+            .expect_err("forbidden state update should fail");
+
+        match error {
+            HomeserverError::Api { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("M_FORBIDDEN"));
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_invite_as_bot() {
+        let server = MockServer::start().await;
+        let user = guest_user();
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/rooms/!room:example.com/invite"))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .and(body_json(json!({"user_id": GUEST_USER})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.invite(&room(), &user)
+            .await
+            .expect("invite should succeed");
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_send_text_as_bot() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("PUT"))
+            .and(path_regex(
+                r"^/_matrix/client/v3/rooms/!room:example\.com/send/m\.room\.message/[^/]+$",
+            ))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .and(body_json(
+                json!({"msgtype": "m.text", "body": "hello guest"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$message"})))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.send_text(&room(), "hello guest")
+            .await
+            .expect("first message should send");
+        hs.send_text(&room(), "hello guest")
+            .await
+            .expect("second message should send");
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("requests should be recorded");
+        assert_eq!(requests.len(), 2);
+        let paths: std::collections::HashSet<String> = requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect();
+        assert_eq!(paths.len(), 2, "each message needs a fresh txn id");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_deactivate_with_guest_token_and_password_auth() {
+        let server = MockServer::start().await;
+        let user = guest_user();
+        let token = AccessToken::parse("guest-access-token").expect("token should parse");
+        let password = GuestPassword::new("guest-password");
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/account/deactivate"))
+            .and(bearer_token("guest-access-token"))
+            .and(body_json(json!({
+                "auth": {
+                    "type": "m.login.password",
+                    "identifier": {
+                        "type": "m.id.user",
+                        "user": GUEST_USER,
+                    },
+                    "password": "guest-password",
+                },
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id_server_unbind_result": "no-support"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.deactivate(&user, &token, &password)
+            .await
+            .expect("deactivate should succeed");
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_read_whoami_with_guest_token() {
+        let server = MockServer::start().await;
+        let token = AccessToken::parse("guest-access-token").expect("token should parse");
+
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/account/whoami"))
+            .and(bearer_token("guest-access-token"))
+            .and(query_param_is_missing("user_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"user_id": GUEST_USER})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let resolved = hs.whoami(&token).await.expect("whoami should succeed");
+
+        assert_eq!(resolved, guest_user());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_error_on_non_2xx() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("PUT"))
+            .and(path_regex(
+                r"^/_matrix/client/v3/rooms/!room:example\.com/send/m\.room\.message/[^/]+$",
+            ))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "M_FORBIDDEN: sender does not have enough power",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let error = hs
+            .send_text(&room(), "hello guest")
+            .await
+            .expect_err("non-2xx should fail");
+
+        match error {
+            HomeserverError::Api { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("M_FORBIDDEN"));
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_report_malformed_success_body_as_transport_error() {
+        let server = MockServer::start().await;
+        let token = AccessToken::parse("guest-access-token").expect("token should parse");
+
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/account/whoami"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let error = hs
+            .whoami(&token)
+            .await
+            .expect_err("malformed body should fail");
+
+        assert!(matches!(error, HomeserverError::Transport(_)));
+        server.verify().await;
+    }
+}

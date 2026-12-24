@@ -137,6 +137,9 @@ pub enum HomeserverError {
     /// The homeserver returned a non-success response.
     #[error("homeserver returned {status}: {body}")]
     Api { status: u16, body: String },
+    /// The homeserver could not be reached or returned an unusable response.
+    #[error("homeserver transport error: {0}")]
+    Transport(String),
 }
 
 /// Matrix homeserver operations needed by the application.
