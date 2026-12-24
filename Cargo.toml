@@ -1,0 +1,15 @@
+[package]
+name = "guestcall"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Matrix appservice granting guest access to Element Call voice rooms"
+publish = false
+
+[dependencies]
+figment = { version = "0.10", features = ["env"] }
+humantime = "2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
