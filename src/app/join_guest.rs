@@ -152,17 +152,10 @@ impl JoinGuest {
                     "stored guest token is no longer valid; minting a replacement"
                 ),
             }
-            if let Err(error) = self
-                .homeserver
-                .deactivate(&existing.user, &existing.token, &existing.password)
-                .await
-            {
-                tracing::warn!(
-                    guest_user = existing.user.as_str(),
-                    %error,
-                    "could not deactivate stale guest user before minting a replacement"
-                );
-            }
+            // The stored token just failed whoami, so deactivation must obtain a
+            // fresh token through the stored password before the row is replaced.
+            self.deactivate_registered_guest(&existing.user, &existing.password, None)
+                .await;
         } else if self.guests.count_by_link(&link.id).await? >= link.max_guests {
             return Err(JoinError::GuestLimitReached);
         }
@@ -441,7 +434,7 @@ mod tests {
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: GUEST_MIN_POWER_LEVEL,
+                    min_pl: 0,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -832,7 +825,7 @@ mod tests {
         // Assert
         assert_eq!(outcome.user, minted_user());
         assert_eq!(outcome.room, room());
-        assert_eq!(outcome.token, token("fake-access-token-1"));
+        assert_eq!(outcome.token, token("fake-access-token-2"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         assert_eq!(
             fx.homeserver.calls().await,
@@ -841,9 +834,12 @@ mod tests {
                 Call::Whoami {
                     token: stale_token.clone(),
                 },
+                Call::Login {
+                    user: stale_user.clone(),
+                },
                 Call::Deactivate {
                     user: stale_user,
-                    token: stale_token,
+                    token: token("fake-access-token-1"),
                     password: stale_password,
                 },
                 Call::RegisterUser {
@@ -861,7 +857,7 @@ mod tests {
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: GUEST_MIN_POWER_LEVEL,
+                    min_pl: 0,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -875,7 +871,7 @@ mod tests {
             .expect("lookup should succeed")
             .expect("replacement should be stored");
         assert_eq!(stored.user, minted_user());
-        assert_eq!(stored.token, token("fake-access-token-1"));
+        assert_eq!(stored.token, token("fake-access-token-2"));
         assert_eq!(stored.password, minted_password());
         assert_eq!(
             fx.guests
@@ -930,7 +926,7 @@ mod tests {
         // Assert
         assert_eq!(outcome.user, minted_user());
         assert_eq!(outcome.room, room());
-        assert_eq!(outcome.token, token("fake-access-token-1"));
+        assert_eq!(outcome.token, token("fake-access-token-2"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         assert_eq!(
             fx.homeserver.calls().await,
@@ -939,9 +935,12 @@ mod tests {
                 Call::Whoami {
                     token: stale_token.clone(),
                 },
+                Call::Login {
+                    user: stale_user.clone(),
+                },
                 Call::Deactivate {
                     user: stale_user,
-                    token: stale_token,
+                    token: token("fake-access-token-1"),
                     password: stale_password,
                 },
                 Call::RegisterUser {
@@ -959,7 +958,7 @@ mod tests {
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: GUEST_MIN_POWER_LEVEL,
+                    min_pl: 0,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -973,7 +972,7 @@ mod tests {
             .expect("lookup should succeed")
             .expect("replacement should be stored");
         assert_eq!(stored.user, minted_user());
-        assert_eq!(stored.token, token("fake-access-token-1"));
+        assert_eq!(stored.token, token("fake-access-token-2"));
         assert_eq!(stored.password, minted_password());
         assert_eq!(
             fx.guests
@@ -1022,30 +1021,43 @@ mod tests {
 
         // Assert
         assert_eq!(outcome.user, minted_user());
-        assert_eq!(outcome.token, token("fake-access-token-1"));
-        let calls = fx.homeserver.calls().await;
-        assert!(
-            matches!(
-                calls.as_slice(),
-                [
-                    Call::CallState { .. },
-                    Call::Whoami { token: t },
-                    Call::Deactivate {
-                        user: d_user,
-                        token: d_token,
-                        password: d_password,
-                    },
-                    Call::RegisterUser { .. },
-                    Call::Invite { .. },
-                    Call::Join { .. },
-                    Call::EnsurePowerLevel { .. },
-                    Call::Login { .. },
-                ] if t == &stale_token
-                    && d_user == &stale_user
-                    && d_token == &stale_token
-                    && d_password == &stale_password
-            ),
-            "replacement should deactivate the stored guest first: {calls:?}"
+        assert_eq!(outcome.token, token("fake-access-token-2"));
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::CallState { room: room() },
+                Call::Whoami {
+                    token: stale_token.clone(),
+                },
+                Call::Login {
+                    user: stale_user.clone(),
+                },
+                Call::Deactivate {
+                    user: stale_user,
+                    token: token("fake-access-token-1"),
+                    password: stale_password,
+                },
+                Call::RegisterUser {
+                    localpart: minted_localpart(),
+                    password: minted_password(),
+                },
+                Call::Invite {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::Join {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::EnsurePowerLevel {
+                    room: room(),
+                    user: minted_user(),
+                    min_pl: 0,
+                },
+                Call::Login {
+                    user: minted_user(),
+                },
+            ]
         );
         let stored = fx
             .guests
@@ -1054,7 +1066,7 @@ mod tests {
             .expect("lookup should succeed")
             .expect("replacement should be stored");
         assert_eq!(stored.user, minted_user());
-        assert_eq!(stored.token, token("fake-access-token-1"));
+        assert_eq!(stored.token, token("fake-access-token-2"));
         assert_eq!(
             fx.guests
                 .count_by_link(&link.id)
