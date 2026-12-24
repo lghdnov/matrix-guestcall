@@ -42,7 +42,8 @@ impl RevokeLink {
 
     /// Marks the room's active link revoked and deactivates every guest of
     /// that link. Guest deactivation is best-effort per guest: one failure
-    /// does not abort the remaining deactivations.
+    /// does not abort the remaining deactivations. Every attempted guest is
+    /// marked swept so expiry sweeps skip it later.
     pub async fn execute(&self, room: &RoomId) -> Result<(), RevokeError> {
         let Some(mut link) = self.links.find_active_by_room(room).await? else {
             return Err(RevokeError::NoActiveLink);
@@ -58,6 +59,7 @@ impl RevokeLink {
                 Some(&guest.token),
             )
             .await;
+            self.guests.mark_swept(&guest.id).await?;
         }
         Ok(())
     }
@@ -338,6 +340,9 @@ mod tests {
                 .expect("count should succeed"),
             1
         );
+        assert!(fx.guests.is_swept(&first.id).await);
+        assert!(fx.guests.is_swept(&second.id).await);
+        assert!(!fx.guests.is_swept(&unrelated_guest.id).await);
     }
 
     #[tokio::test]
@@ -524,6 +529,8 @@ mod tests {
                 },
             ]
         );
+        assert!(guests.is_swept(&first.id).await);
+        assert!(guests.is_swept(&second.id).await);
     }
 
     #[test]

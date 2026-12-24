@@ -260,7 +260,7 @@ mod tests {
         Operation,
     };
     use crate::domain::call::RoomCallState;
-    use crate::domain::guest::{Guest, GuestPassword};
+    use crate::domain::guest::{Guest, GuestId, GuestPassword};
     use crate::domain::ids::{
         AccessToken, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId,
     };
@@ -1081,6 +1081,10 @@ mod tests {
 
         async fn list_by_link(&self, link: &LinkId) -> Result<Vec<Guest>, RepoError> {
             self.inner.list_by_link(link).await
+        }
+
+        async fn mark_swept(&self, guest: &GuestId) -> Result<(), RepoError> {
+            self.inner.mark_swept(guest).await
         }
     }
 

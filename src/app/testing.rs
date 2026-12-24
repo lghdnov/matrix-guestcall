@@ -12,7 +12,7 @@
 //! let links = InMemoryLinks::with_guests(&guests);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -526,9 +526,12 @@ impl HomeserverPort for FakeHomeserver {
 /// `expired_with_guests` reads guests from a shared store; use
 /// [`InMemoryLinks::with_guests`] to share it with an [`InMemoryGuests`].
 /// A standalone `InMemoryLinks::new()` reports expired links with no guests.
+/// Guests marked swept through a shared [`InMemoryGuests`] are omitted from
+/// `expired_with_guests`, and links whose guests were all swept are dropped.
 pub struct InMemoryLinks {
     links: Mutex<HashMap<LinkId, Link>>,
     guests: Arc<Mutex<HashMap<GuestId, Guest>>>,
+    swept: Arc<Mutex<HashSet<GuestId>>>,
 }
 
 impl InMemoryLinks {
@@ -537,6 +540,7 @@ impl InMemoryLinks {
         Self {
             links: Mutex::new(HashMap::new()),
             guests: Arc::new(Mutex::new(HashMap::new())),
+            swept: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -545,6 +549,7 @@ impl InMemoryLinks {
         Self {
             links: Mutex::new(HashMap::new()),
             guests: Arc::clone(&guests.guests),
+            swept: Arc::clone(&guests.swept),
         }
     }
 }
@@ -592,6 +597,7 @@ impl LinkRepository for InMemoryLinks {
     ) -> Result<Vec<(Link, Vec<Guest>)>, RepoError> {
         let links = self.links.lock().await;
         let guest_store = self.guests.lock().await;
+        let swept = self.swept.lock().await;
         let mut expired: Vec<Link> = links
             .values()
             .filter(|link| matches!(link.is_usable(now), LinkUsable::No(Reason::Expired)))
@@ -600,14 +606,21 @@ impl LinkRepository for InMemoryLinks {
         expired.sort_by_key(|link| (link.created_at, link.id.0));
         let expired_with_guests = expired
             .into_iter()
-            .map(|link| {
-                let mut guests: Vec<Guest> = guest_store
+            .filter_map(|link| {
+                let existing = guest_store
                     .values()
                     .filter(|guest| guest.link == link.id)
+                    .count();
+                let mut guests: Vec<Guest> = guest_store
+                    .values()
+                    .filter(|guest| guest.link == link.id && !swept.contains(&guest.id))
                     .cloned()
                     .collect();
+                if existing > 0 && guests.is_empty() {
+                    return None;
+                }
                 guests.sort_by_key(|guest| (guest.created_at, guest.id.0));
-                (link, guests)
+                Some((link, guests))
             })
             .collect();
         Ok(expired_with_guests)
@@ -621,6 +634,7 @@ impl LinkRepository for InMemoryLinks {
 /// existing guest replaces that guest.
 pub struct InMemoryGuests {
     guests: Arc<Mutex<HashMap<GuestId, Guest>>>,
+    swept: Arc<Mutex<HashSet<GuestId>>>,
 }
 
 impl InMemoryGuests {
@@ -628,7 +642,13 @@ impl InMemoryGuests {
     pub fn new() -> Self {
         Self {
             guests: Arc::new(Mutex::new(HashMap::new())),
+            swept: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Returns whether `guest` has been marked swept.
+    pub async fn is_swept(&self, guest: &GuestId) -> bool {
+        self.swept.lock().await.contains(guest)
     }
 }
 
@@ -677,6 +697,11 @@ impl GuestRepository for InMemoryGuests {
             .collect();
         list.sort_by_key(|guest| (guest.created_at, guest.id.0));
         Ok(list)
+    }
+
+    async fn mark_swept(&self, guest: &GuestId) -> Result<(), RepoError> {
+        self.swept.lock().await.insert(*guest);
+        Ok(())
     }
 }
 
@@ -1054,5 +1079,64 @@ mod tests {
             .await
             .expect("sweep query should succeed");
         assert_eq!(expired_links, vec![(expired, vec![guest])]);
+    }
+
+    #[tokio::test]
+    async fn in_memory_links_expired_with_guests_excludes_swept_guests() {
+        let guests = InMemoryGuests::new();
+        let links = InMemoryLinks::with_guests(&guests);
+        let created = at(1_000);
+        let expired = Link::new(
+            room("!expired:example.com"),
+            LinkToken::parse("link000000000000000001").expect("valid token"),
+            created,
+            Duration::from_secs(60),
+            5,
+        );
+        links.insert(&expired).await.expect("insert should succeed");
+        let first = Guest::new(
+            expired.id,
+            SessionId::parse("sess000000000000000001").expect("valid session"),
+            user("@guest_0123456789abcdef:example.com"),
+            AccessToken::parse("fake-access-token-1").expect("valid access token"),
+            GuestPassword::new("pw-1"),
+            created,
+        );
+        let second = Guest::new(
+            expired.id,
+            SessionId::parse("sess000000000000000002").expect("valid session"),
+            user("@guest_fedcba9876543210:example.com"),
+            AccessToken::parse("fake-access-token-2").expect("valid access token"),
+            GuestPassword::new("pw-2"),
+            created + TimeDelta::seconds(1),
+        );
+        guests.insert(&first).await.expect("insert should succeed");
+        guests.insert(&second).await.expect("insert should succeed");
+
+        guests
+            .mark_swept(&first.id)
+            .await
+            .expect("mark swept should succeed");
+        assert!(guests.is_swept(&first.id).await);
+        assert!(!guests.is_swept(&second.id).await);
+        assert_eq!(
+            links
+                .expired_with_guests(at(1_100))
+                .await
+                .expect("sweep query should succeed"),
+            vec![(expired.clone(), vec![second.clone()])]
+        );
+
+        guests
+            .mark_swept(&second.id)
+            .await
+            .expect("mark swept should succeed");
+        assert!(
+            links
+                .expired_with_guests(at(1_100))
+                .await
+                .expect("sweep query should succeed")
+                .is_empty()
+        );
     }
 }

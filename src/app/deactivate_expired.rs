@@ -5,23 +5,33 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::app::deactivation::deactivate_guest;
-use crate::app::ports::{HomeserverPort, LinkRepository, RepoError};
+use crate::app::ports::{GuestRepository, HomeserverPort, LinkRepository, RepoError};
 
 /// Deactivates every guest of every expired link at a point in time.
 pub struct DeactivateExpired {
     homeserver: Arc<dyn HomeserverPort>,
     links: Arc<dyn LinkRepository>,
+    guests: Arc<dyn GuestRepository>,
 }
 
 impl DeactivateExpired {
     /// Creates the use case from its ports.
-    pub fn new(homeserver: Arc<dyn HomeserverPort>, links: Arc<dyn LinkRepository>) -> Self {
-        Self { homeserver, links }
+    pub fn new(
+        homeserver: Arc<dyn HomeserverPort>,
+        links: Arc<dyn LinkRepository>,
+        guests: Arc<dyn GuestRepository>,
+    ) -> Self {
+        Self {
+            homeserver,
+            links,
+            guests,
+        }
     }
 
-    /// Sweeps expired links at `now`, deactivates all their guests and returns
-    /// the number of expired links processed. Guest deactivation is
-    /// best-effort per guest: one failure does not abort the sweep.
+    /// Sweeps expired links at `now`, deactivates all their unswept guests and
+    /// returns the number of expired links processed. Guest deactivation is
+    /// best-effort per guest: one failure does not abort the sweep. Each
+    /// attempted guest is marked swept so later sweeps skip it.
     pub async fn execute(&self, now: DateTime<Utc>) -> Result<usize, RepoError> {
         let expired = self.links.expired_with_guests(now).await?;
         let processed_links = expired.len();
@@ -34,6 +44,7 @@ impl DeactivateExpired {
                     Some(&guest.token),
                 )
                 .await;
+                self.guests.mark_swept(&guest.id).await?;
             }
         }
         Ok(processed_links)
@@ -101,7 +112,7 @@ mod tests {
         let homeserver = Arc::new(FakeHomeserver::new());
         let guests = Arc::new(InMemoryGuests::new());
         let links = Arc::new(InMemoryLinks::with_guests(&guests));
-        let use_case = DeactivateExpired::new(homeserver.clone(), links.clone());
+        let use_case = DeactivateExpired::new(homeserver.clone(), links.clone(), guests.clone());
         Fixture {
             homeserver,
             links,
@@ -213,6 +224,193 @@ mod tests {
                 .expect("lookup should succeed")
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn should_make_zero_homeserver_calls_on_second_sweep_pass() {
+        // Arrange
+        let fx = fixture();
+        let expired = link(
+            "!expired:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        fx.links
+            .insert(&expired)
+            .await
+            .expect("link insert should succeed");
+        let guests_list = [
+            guest(
+                &expired,
+                "sess000000000000000001",
+                "@guest_0000000000000001:example.com",
+                "stored-token-1",
+                "pw-1",
+                created_at(),
+            ),
+            guest(
+                &expired,
+                "sess000000000000000002",
+                "@guest_0000000000000002:example.com",
+                "stored-token-2",
+                "pw-2",
+                created_at() + TimeDelta::seconds(1),
+            ),
+        ];
+        for stored in &guests_list {
+            fx.guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        let now = created_at() + TimeDelta::seconds(600);
+
+        // Act
+        let first = fx
+            .use_case
+            .execute(now)
+            .await
+            .expect("sweep should succeed");
+        let calls_after_first = fx.homeserver.calls().await;
+        let second = fx
+            .use_case
+            .execute(now)
+            .await
+            .expect("sweep should succeed");
+
+        // Assert
+        assert_eq!(first, 1);
+        assert_eq!(calls_after_first.len(), 2);
+        for stored in &guests_list {
+            assert!(fx.guests.is_swept(&stored.id).await);
+        }
+        assert_eq!(second, 0);
+        assert_eq!(fx.homeserver.calls().await, calls_after_first);
+    }
+
+    #[tokio::test]
+    async fn should_attempt_each_guest_only_once_even_after_failed_deactivation() {
+        // Arrange
+        let fx = fixture();
+        let expired = link(
+            "!expired:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        fx.links
+            .insert(&expired)
+            .await
+            .expect("link insert should succeed");
+        let first_guest = guest(
+            &expired,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        fx.guests
+            .insert(&first_guest)
+            .await
+            .expect("guest insert should succeed");
+        fx.homeserver
+            .set_failure(
+                Operation::Deactivate,
+                HomeserverError::Api {
+                    status: 401,
+                    body: "M_UNKNOWN_TOKEN".to_owned(),
+                },
+            )
+            .await;
+        let now = created_at() + TimeDelta::seconds(600);
+
+        // Act
+        let first = fx
+            .use_case
+            .execute(now)
+            .await
+            .expect("sweep should succeed");
+        let calls_after_first = fx.homeserver.calls().await;
+        let second = fx
+            .use_case
+            .execute(now)
+            .await
+            .expect("sweep should succeed");
+
+        // Assert
+        assert_eq!(first, 1);
+        assert!(
+            calls_after_first.contains(&Call::Login {
+                user: first_guest.user.clone(),
+            }),
+            "failed deactivation attempt should still have happened: {calls_after_first:?}"
+        );
+        assert!(fx.guests.is_swept(&first_guest.id).await);
+        assert_eq!(second, 0);
+        assert_eq!(fx.homeserver.calls().await, calls_after_first);
+    }
+
+    #[tokio::test]
+    async fn should_only_attempt_guests_not_yet_swept() {
+        // Arrange
+        let fx = fixture();
+        let expired = link(
+            "!expired:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        fx.links
+            .insert(&expired)
+            .await
+            .expect("link insert should succeed");
+        let already_swept = guest(
+            &expired,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let pending = guest(
+            &expired,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at() + TimeDelta::seconds(1),
+        );
+        for stored in [&already_swept, &pending] {
+            fx.guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        fx.guests
+            .mark_swept(&already_swept.id)
+            .await
+            .expect("mark swept should succeed");
+
+        // Act
+        let processed = fx
+            .use_case
+            .execute(created_at() + TimeDelta::seconds(600))
+            .await
+            .expect("sweep should succeed");
+
+        // Assert
+        assert_eq!(processed, 1);
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![Call::Deactivate {
+                user: pending.user.clone(),
+                token: pending.token.clone(),
+                password: pending.password.clone(),
+            }]
+        );
+        assert!(fx.guests.is_swept(&pending.id).await);
     }
 
     #[tokio::test]

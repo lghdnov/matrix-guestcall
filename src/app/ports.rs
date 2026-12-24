@@ -8,7 +8,7 @@ use rand::RngCore;
 
 use crate::domain::call::RoomCallState;
 use crate::domain::error::DomainError;
-use crate::domain::guest::{Guest, GuestPassword};
+use crate::domain::guest::{Guest, GuestId, GuestPassword};
 use crate::domain::ids::{AccessToken, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId};
 use crate::domain::link::{Link, LinkId};
 
@@ -103,7 +103,9 @@ pub trait LinkRepository: Send + Sync {
     async fn find_active_by_room(&self, room: &RoomId) -> Result<Option<Link>, RepoError>;
     /// Persists link state changes such as revocation.
     async fn save(&self, link: &Link) -> Result<(), RepoError>;
-    /// Lists expired links together with their guests.
+    /// Lists expired active links together with the guests that have not yet
+    /// been attempted by the sweep. Links whose guests were all attempted are
+    /// omitted.
     async fn expired_with_guests(
         &self,
         now: DateTime<Utc>,
@@ -125,6 +127,8 @@ pub trait GuestRepository: Send + Sync {
     async fn count_by_link(&self, link: &LinkId) -> Result<u32, RepoError>;
     /// Lists guests that joined through a link.
     async fn list_by_link(&self, link: &LinkId) -> Result<Vec<Guest>, RepoError>;
+    /// Marks a guest as attempted by the expiry sweep so later sweeps skip it.
+    async fn mark_swept(&self, guest: &GuestId) -> Result<(), RepoError>;
 }
 
 /// Errors produced by homeserver adapters.
