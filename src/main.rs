@@ -22,6 +22,8 @@ use guestcall::http::{AppState, app_router};
 use guestcall::infra::homeserver::{DEFAULT_HTTP_TIMEOUT, TuwunelHomeserver};
 use guestcall::infra::sqlite::{SqliteGuests, SqliteInitError, SqliteLinks, connect};
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 const BOT_LOCALPART: &str = "guestcall";
@@ -42,6 +44,8 @@ enum StartupError {
     },
     #[error("server error: {0}")]
     Serve(#[from] std::io::Error),
+    #[error("could not install shutdown signal handler: {0}")]
+    Signal(#[source] std::io::Error),
     #[error("sweep worker exited unexpectedly")]
     SweepWorker,
 }
@@ -144,12 +148,19 @@ async fn run(config: Config) -> Result<(), StartupError> {
         .map_err(|source| StartupError::Bind { addr: bind, source })?;
     tracing::info!(%bind, "listening");
 
+    #[cfg(unix)]
+    let sigterm = signal(SignalKind::terminate()).map_err(StartupError::Signal)?;
+    #[cfg(unix)]
+    let shutdown = shutdown_signal(sigterm);
+    #[cfg(not(unix))]
+    let shutdown = shutdown_signal();
+
     let mut sweep_handle = tokio::spawn(sweep_loop(sweep, sweep_interval));
     let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(shutdown);
     let serve_result = tokio::select! {
         result = server => result,
         exited = &mut sweep_handle => {
@@ -184,9 +195,30 @@ async fn sweep_loop(sweep: Arc<DeactivateExpired>, interval: Duration) {
     }
 }
 
+#[cfg(unix)]
+async fn shutdown_signal(mut sigterm: Signal) {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("SIGINT received; stopping server"),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not install SIGINT handler; relying on SIGTERM or process termination"
+                );
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = sigterm.recv() => tracing::info!("SIGTERM received; stopping server"),
+    }
+}
+
+#[cfg(not(unix))]
 async fn shutdown_signal() {
     match tokio::signal::ctrl_c().await {
-        Ok(()) => tracing::info!("shutdown signal received; stopping server"),
+        Ok(()) => tracing::info!("SIGINT received; stopping server"),
         Err(error) => {
             tracing::warn!(
                 %error,
