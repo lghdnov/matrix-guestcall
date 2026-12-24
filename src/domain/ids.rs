@@ -3,6 +3,8 @@
 //! Every constructor validates the value's shape and keeps the inner string
 //! private, so instances always uphold their invariants.
 
+use std::fmt;
+
 use crate::domain::error::DomainError;
 
 const GUEST_LOCALPART_PREFIX: &str = "guest_";
@@ -92,8 +94,17 @@ impl GuestLocalpart {
 }
 
 /// Matrix access token issued for a guest session.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The value is redacted from `Debug`; callers must explicitly use
+/// [`AccessToken::as_str`] when sending it to the homeserver.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AccessToken(String);
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AccessToken").field(&"REDACTED").finish()
+    }
+}
 
 impl AccessToken {
     /// Parses an access token, which must be non-empty without whitespace or controls.
@@ -127,8 +138,17 @@ impl LinkToken {
 }
 
 /// Opaque 128-bit browser session identifier encoded as 22 base64url characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The value is redacted from `Debug`; callers must explicitly use
+/// [`SessionId::as_str`] when addressing the session record.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(String);
+
+impl fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SessionId").field(&"REDACTED").finish()
+    }
+}
 
 impl SessionId {
     /// Parses a 22-character base64url session identifier.
@@ -273,5 +293,21 @@ mod tests {
             AccessToken::parse(""),
             Err(DomainError::InvalidToken)
         ));
+    }
+
+    #[test]
+    fn should_redact_session_and_access_token_in_debug() {
+        let session =
+            SessionId::parse("ABCDEFGHIJKLMNOPQRSTUV").expect("valid session id should parse");
+        let access =
+            AccessToken::parse("syt_secret_token").expect("valid access token should parse");
+
+        let rendered_session = format!("{session:?}");
+        let rendered_access = format!("{access:?}");
+
+        assert!(rendered_session.contains("REDACTED"));
+        assert!(!rendered_session.contains("ABCDEFGHIJKLMNOPQRSTUV"));
+        assert!(rendered_access.contains("REDACTED"));
+        assert!(!rendered_access.contains("syt_secret_token"));
     }
 }

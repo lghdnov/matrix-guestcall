@@ -115,6 +115,8 @@ mod tests {
 
         let rendered = format!("{guest:?}");
         assert!(!rendered.contains("super-secret-password"));
+        assert!(!rendered.contains("syt_token"));
+        assert!(!rendered.contains("ABCDEFGHIJKLMNOPQRSTUV"));
         assert!(rendered.contains("REDACTED"));
     }
 }
