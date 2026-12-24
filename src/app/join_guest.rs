@@ -1,8 +1,9 @@
 //! Use case: join a guest session through an invitation link.
 //!
-//! The use case validates the link, its guest limit and the room's active call
-//! state before either reusing the session's existing guest or minting a new
-//! one. Partial mint failures deactivate the registered guest user.
+//! The use case validates the link and the room's active call state before
+//! reusing the session's existing guest, replacing a dead one, or enforcing
+//! the link's guest limit before minting a new guest. Partial mint failures
+//! deactivate the registered guest user.
 
 use std::fmt;
 use std::sync::Arc;
@@ -126,14 +127,12 @@ impl JoinGuest {
             return Err(JoinError::LinkNotFound);
         }
 
-        if self.guests.count_by_link(&link.id).await? >= link.max_guests {
-            return Err(JoinError::GuestLimitReached);
-        }
-
         if !self.homeserver.call_state(&link.room).await?.is_active(now) {
             return Err(JoinError::CallNotActive);
         }
 
+        // Reuse and replacement keep the session's existing guest row, so the
+        // link's guest limit only gates entirely new guests.
         if let Some(existing) = self
             .guests
             .find_by_session_and_link(&request.session, &link.id)
@@ -164,6 +163,8 @@ impl JoinGuest {
                     "could not deactivate stale guest user before minting a replacement"
                 );
             }
+        } else if self.guests.count_by_link(&link.id).await? >= link.max_guests {
+            return Err(JoinError::GuestLimitReached);
         }
 
         let guest = self.mint(&link, &request.session, now).await?;
@@ -613,7 +614,10 @@ mod tests {
 
         // Assert
         assert_eq!(error, JoinError::GuestLimitReached);
-        assert!(fx.homeserver.calls().await.is_empty());
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![Call::CallState { room: room() }]
+        );
         assert_eq!(
             fx.guests
                 .count_by_link(&limited.id)
@@ -724,6 +728,161 @@ mod tests {
                 .await
                 .expect("lookup should succeed")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reuse_guest_on_full_link_without_limit_error() {
+        // Arrange
+        let fx = fixture();
+        let full_link = Link::new(room(), link_token(), created_at(), TTL, 1);
+        fx.links
+            .insert(&full_link)
+            .await
+            .expect("link insert should succeed");
+        let stored_user = user("@guest_0123456789abcdef:example.com");
+        let stored_token = token("stored-access-token");
+        let stored = Guest::new(
+            full_link.id,
+            session(),
+            stored_user.clone(),
+            stored_token.clone(),
+            GuestPassword::new("stored-password"),
+            created_at(),
+        );
+        fx.guests
+            .insert(&stored)
+            .await
+            .expect("guest insert should succeed");
+        fx.homeserver
+            .script_whoami(&stored_token, Ok(stored_user.clone()))
+            .await;
+
+        // Act
+        let outcome = fx
+            .use_case
+            .execute(request())
+            .await
+            .expect("reuse on a full link should succeed");
+
+        // Assert
+        assert_eq!(outcome.user, stored_user);
+        assert_eq!(outcome.room, room());
+        assert_eq!(outcome.token, stored_token);
+        assert_eq!(outcome.homeserver, HOMESERVER_URL);
+        let calls = fx.homeserver.calls().await;
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [Call::CallState { room: r }, Call::Whoami { token: t }]
+                    if r == &room() && t == &stored_token
+            ),
+            "reuse on a full link must not mint or check the limit: {calls:?}"
+        );
+        assert_eq!(
+            fx.guests
+                .count_by_link(&full_link.id)
+                .await
+                .expect("count should succeed"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn should_mint_replacement_on_full_link_when_token_dead() {
+        // Arrange
+        let fx = fixture();
+        let full_link = Link::new(room(), link_token(), created_at(), TTL, 1);
+        fx.links
+            .insert(&full_link)
+            .await
+            .expect("link insert should succeed");
+        let stale_user = user("@guest_0123456789abcdef:example.com");
+        let stale_token = token("dead-access-token");
+        let stale_password = GuestPassword::new("old-password");
+        let stale = Guest::new(
+            full_link.id,
+            session(),
+            stale_user.clone(),
+            stale_token.clone(),
+            stale_password.clone(),
+            created_at(),
+        );
+        fx.guests
+            .insert(&stale)
+            .await
+            .expect("guest insert should succeed");
+        fx.homeserver
+            .script_whoami(
+                &stale_token,
+                Err(HomeserverError::Api {
+                    status: 401,
+                    body: "M_UNKNOWN_TOKEN".to_owned(),
+                }),
+            )
+            .await;
+
+        // Act
+        let outcome = fx
+            .use_case
+            .execute(request())
+            .await
+            .expect("replacement on a full link should succeed");
+
+        // Assert
+        assert_eq!(outcome.user, minted_user());
+        assert_eq!(outcome.room, room());
+        assert_eq!(outcome.token, token("fake-access-token-1"));
+        assert_eq!(outcome.homeserver, HOMESERVER_URL);
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::CallState { room: room() },
+                Call::Whoami {
+                    token: stale_token.clone(),
+                },
+                Call::Deactivate {
+                    user: stale_user,
+                    token: stale_token,
+                    password: stale_password,
+                },
+                Call::RegisterUser {
+                    localpart: minted_localpart(),
+                    password: minted_password(),
+                },
+                Call::Invite {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::Join {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::EnsurePowerLevel {
+                    room: room(),
+                    user: minted_user(),
+                    min_pl: GUEST_MIN_POWER_LEVEL,
+                },
+                Call::Login {
+                    user: minted_user(),
+                },
+            ]
+        );
+        let stored = fx
+            .guests
+            .find_by_session_and_link(&session(), &full_link.id)
+            .await
+            .expect("lookup should succeed")
+            .expect("replacement should be stored");
+        assert_eq!(stored.user, minted_user());
+        assert_eq!(stored.token, token("fake-access-token-1"));
+        assert_eq!(stored.password, minted_password());
+        assert_eq!(
+            fx.guests
+                .count_by_link(&full_link.id)
+                .await
+                .expect("count should succeed"),
+            1
         );
     }
 
