@@ -1,6 +1,8 @@
 import { ClientEvent, SyncState, createClient, type MatrixClient } from 'matrix-js-sdk';
+import { logger } from 'matrix-js-sdk/lib/logger';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
+import { bootstrapGuestClient } from './clientStart';
 import { appErrorMessage } from './errorMessages';
 import type { JoinErrorCode, JoinResponse } from './join';
 import { JoinRequestError, joinByToken, parseTokenFromPath } from './join';
@@ -97,9 +99,15 @@ export function App() {
       matrixClient.on(ClientEvent.Sync, markSyncedWhenRoomAvailable);
 
       try {
-        // matrix-js-sdk 45 exposes `startClient()`; there is no `start()` alias.
-        await matrixClient.startClient();
-      } catch {
+        // Rust crypto must be initialized before startClient() so the guest
+        // device has keys ready for encrypted rooms (Element Call uses the
+        // host client's crypto).
+        await bootstrapGuestClient(matrixClient);
+      } catch (error) {
+        logger.error(
+          'Could not start guest matrix client',
+          error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error',
+        );
         if (!cancelled && !synced) {
           clearSyncTimeout();
           appStore.setState({ phase: 'join-error', code: 'client-start' });
