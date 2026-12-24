@@ -1,9 +1,14 @@
-import { useEffect, useRef } from 'react';
 import { ClientEvent, SyncState, createClient, type MatrixClient } from 'matrix-js-sdk';
+import { Suspense, lazy, useEffect, useState } from 'react';
 
+import { appErrorMessage } from './errorMessages';
 import type { JoinErrorCode, JoinResponse } from './join';
 import { JoinRequestError, joinByToken, parseTokenFromPath } from './join';
 import { appStore, useAppState } from './state';
+
+export const SYNC_TIMEOUT_MS = 30_000;
+
+const Call = lazy(() => import('./Call'));
 
 function toJoinErrorCode(error: unknown): JoinErrorCode {
   return error instanceof JoinRequestError ? error.error.type : 'internal';
@@ -11,12 +16,21 @@ function toJoinErrorCode(error: unknown): JoinErrorCode {
 
 export function App() {
   const state = useAppState();
-  const clientRef = useRef<MatrixClient | null>(null);
+  const [client, setClient] = useState<MatrixClient | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    let syncTimeout: number | null = null;
     let client: MatrixClient | null = null;
     let handleSync: ((syncState: SyncState) => void) | null = null;
+    let synced = false;
+
+    const clearSyncTimeout = (): void => {
+      if (syncTimeout !== null) {
+        window.clearTimeout(syncTimeout);
+        syncTimeout = null;
+      }
+    };
 
     const token = parseTokenFromPath(window.location.pathname);
     if (token === null) {
@@ -46,29 +60,37 @@ export function App() {
 
       appStore.setState({ phase: 'in-call', join, sync: 'pending' });
 
-      // TASK 13 INTEGRATION POINT
-      // E2EE bootstrap (`initRustCrypto`) is intentionally not called here.
-      // Guest call rooms are expected to be unencrypted-friendly until Task 13
-      // verifies the crypto requirements in its smoke test.
+      syncTimeout = window.setTimeout(() => {
+        syncTimeout = null;
+        if (!cancelled && !synced) {
+          appStore.setState({ phase: 'join-error', code: 'sync-timeout' });
+        }
+      }, SYNC_TIMEOUT_MS);
+
       const matrixClient = createClient({
         baseUrl: join.homeserver,
         accessToken: join.access_token,
         userId: join.user_id,
       });
       client = matrixClient;
-      clientRef.current = matrixClient;
+      setClient(matrixClient);
 
       const markSyncedWhenRoomAvailable = (syncState: SyncState) => {
         if (syncState === SyncState.Error) {
-          appStore.setState({ phase: 'join-error', code: 'client-start' });
+          if (!synced && !cancelled) {
+            clearSyncTimeout();
+            appStore.setState({ phase: 'join-error', code: 'client-start' });
+          }
           return;
         }
-        if (syncState !== SyncState.Prepared && syncState !== SyncState.Syncing) {
+        if (synced || (syncState !== SyncState.Prepared && syncState !== SyncState.Syncing)) {
           return;
         }
         if (matrixClient.getRoom(join.room_id) === null) {
           return;
         }
+        synced = true;
+        clearSyncTimeout();
         appStore.setState({ phase: 'in-call', join, sync: 'synced' });
       };
       handleSync = markSyncedWhenRoomAvailable;
@@ -78,12 +100,15 @@ export function App() {
         // matrix-js-sdk 45 exposes `startClient()`; there is no `start()` alias.
         await matrixClient.startClient();
       } catch {
-        if (!cancelled) {
+        if (!cancelled && !synced) {
+          clearSyncTimeout();
           appStore.setState({ phase: 'join-error', code: 'client-start' });
         }
         return;
       }
-      if (!cancelled && matrixClient.getRoom(join.room_id) !== null) {
+      if (!cancelled && !synced && matrixClient.getRoom(join.room_id) !== null) {
+        synced = true;
+        clearSyncTimeout();
         appStore.setState({ phase: 'in-call', join, sync: 'synced' });
       }
     }
@@ -92,12 +117,12 @@ export function App() {
 
     return () => {
       cancelled = true;
+      clearSyncTimeout();
       if (client !== null) {
         if (handleSync !== null) {
           client.off(ClientEvent.Sync, handleSync);
         }
         client.stopClient();
-        clientRef.current = null;
       }
     };
   }, []);
@@ -113,9 +138,11 @@ export function App() {
   if (state.phase === 'join-error') {
     return (
       <main>
-        <section role="alert">
+        <section role="alert" data-testid="join-error">
           <h1>Could not join the call</h1>
-          <p data-testid="join-error-code">{state.code}</p>
+          <p data-testid="join-error-message" data-error-code={state.code}>
+            {appErrorMessage(state.code)}
+          </p>
         </section>
       </main>
     );
@@ -123,19 +150,10 @@ export function App() {
 
   return (
     <main>
-      {state.sync === 'synced' ? (
-        <section data-testid="call-panel">
-          <h1>You are in the call</h1>
-          <dl>
-            <dt>User</dt>
-            <dd>{state.join.user_id}</dd>
-            <dt>Room</dt>
-            <dd>{state.join.room_id}</dd>
-          </dl>
-          {/* TASK 13 INTEGRATION POINT: replace this placeholder panel with the
-              Element Call component, wrapped in a MatrixClientContext provider
-              backed by clientRef.current. The client is synced for this room. */}
-        </section>
+      {state.sync === 'synced' && client !== null ? (
+        <Suspense fallback={<p role="status">Loading the call…</p>}>
+          <Call client={client} join={state.join} />
+        </Suspense>
       ) : (
         <p role="status">Connecting to the call…</p>
       )}

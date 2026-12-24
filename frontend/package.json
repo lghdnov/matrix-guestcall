@@ -12,6 +12,11 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@element-hq/element-call-component": "0.30.2",
+    "@fontsource/inconsolata": "^5.3.1",
+    "@fontsource/inter": "^5.3.2",
+    "@vector-im/compound-design-tokens": "^11.3.1",
+    "@vector-im/compound-web": "^10.10.1",
     "matrix-js-sdk": "^45.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

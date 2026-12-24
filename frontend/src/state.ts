@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 import type { JoinErrorCode, JoinResponse } from './join';
 
-export type AppErrorCode = JoinErrorCode | 'client-start';
+export type AppErrorCode = JoinErrorCode | 'client-start' | 'sync-timeout';
 
 export type SyncStatus = 'pending' | 'synced';
 
