@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
+use crate::app::deactivation::deactivate_guest;
 use crate::app::ports::{
     Clock, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
     TokenGenerator,
@@ -240,27 +241,7 @@ impl JoinGuest {
         password: &GuestPassword,
         known_token: Option<&AccessToken>,
     ) {
-        let token = match known_token {
-            Some(token) => token.clone(),
-            None => match self.homeserver.login(user).await {
-                Ok(token) => token,
-                Err(error) => {
-                    tracing::warn!(
-                        guest_user = user.as_str(),
-                        %error,
-                        "compensating login failed; registered guest user could not be deactivated"
-                    );
-                    return;
-                }
-            },
-        };
-        if let Err(error) = self.homeserver.deactivate(user, &token, password).await {
-            tracing::warn!(
-                guest_user = user.as_str(),
-                %error,
-                "could not deactivate registered guest user"
-            );
-        }
+        deactivate_guest(self.homeserver.as_ref(), user, password, known_token).await;
     }
 }
 

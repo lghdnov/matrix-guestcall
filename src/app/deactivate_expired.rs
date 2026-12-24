@@ -1,0 +1,353 @@
+//! Use case: sweep expired guest links and deactivate their guests.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+
+use crate::app::deactivation::deactivate_guest;
+use crate::app::ports::{HomeserverPort, LinkRepository, RepoError};
+
+/// Deactivates every guest of every expired link at a point in time.
+pub struct DeactivateExpired {
+    homeserver: Arc<dyn HomeserverPort>,
+    links: Arc<dyn LinkRepository>,
+}
+
+impl DeactivateExpired {
+    /// Creates the use case from its ports.
+    pub fn new(homeserver: Arc<dyn HomeserverPort>, links: Arc<dyn LinkRepository>) -> Self {
+        Self { homeserver, links }
+    }
+
+    /// Sweeps expired links at `now`, deactivates all their guests and returns
+    /// the number of expired links processed. Guest deactivation is
+    /// best-effort per guest: one failure does not abort the sweep.
+    pub async fn execute(&self, now: DateTime<Utc>) -> Result<usize, RepoError> {
+        let expired = self.links.expired_with_guests(now).await?;
+        let processed_links = expired.len();
+        for (_, guests) in &expired {
+            for guest in guests {
+                deactivate_guest(
+                    self.homeserver.as_ref(),
+                    &guest.user,
+                    &guest.password,
+                    Some(&guest.token),
+                )
+                .await;
+            }
+        }
+        Ok(processed_links)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    use super::*;
+    use crate::app::ports::{GuestRepository, HomeserverError};
+    use crate::app::testing::{Call, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation};
+    use crate::domain::guest::{Guest, GuestPassword};
+    use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
+    use crate::domain::link::Link;
+
+    fn created_at() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp should build")
+    }
+
+    fn room(raw: &str) -> RoomId {
+        RoomId::parse(raw).expect("valid room id should parse")
+    }
+
+    fn link(raw_room: &str, raw_token: &str, at: DateTime<Utc>, ttl_secs: u64) -> Link {
+        Link::new(
+            room(raw_room),
+            LinkToken::parse(raw_token).expect("valid link token should parse"),
+            at,
+            Duration::from_secs(ttl_secs),
+            5,
+        )
+    }
+
+    fn guest(
+        owner: &Link,
+        raw_session: &str,
+        raw_user: &str,
+        raw_token: &str,
+        raw_password: &str,
+        at: DateTime<Utc>,
+    ) -> Guest {
+        Guest::new(
+            owner.id,
+            SessionId::parse(raw_session).expect("valid session id should parse"),
+            MatrixUserId::parse(raw_user).expect("valid user id should parse"),
+            AccessToken::parse(raw_token).expect("valid access token should parse"),
+            GuestPassword::new(raw_password),
+            at,
+        )
+    }
+
+    struct Fixture {
+        homeserver: Arc<FakeHomeserver>,
+        links: Arc<InMemoryLinks>,
+        guests: Arc<InMemoryGuests>,
+        use_case: DeactivateExpired,
+    }
+
+    fn fixture() -> Fixture {
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let guests = Arc::new(InMemoryGuests::new());
+        let links = Arc::new(InMemoryLinks::with_guests(&guests));
+        let use_case = DeactivateExpired::new(homeserver.clone(), links.clone());
+        Fixture {
+            homeserver,
+            links,
+            guests,
+            use_case,
+        }
+    }
+
+    #[tokio::test]
+    async fn should_deactivate_guests_of_expired_links_only() {
+        // Arrange
+        let fx = fixture();
+        let first_expired = link(
+            "!expired-a:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        let second_expired = link(
+            "!expired-b:example.com",
+            "link000000000000000002",
+            created_at() + TimeDelta::seconds(1),
+            60,
+        );
+        let active = link(
+            "!active:example.com",
+            "link000000000000000003",
+            created_at(),
+            3_600,
+        );
+        for stored in [&first_expired, &second_expired, &active] {
+            fx.links
+                .insert(stored)
+                .await
+                .expect("link insert should succeed");
+        }
+        let first_guest = guest(
+            &first_expired,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let second_guest = guest(
+            &first_expired,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at() + TimeDelta::seconds(1),
+        );
+        let third_guest = guest(
+            &second_expired,
+            "sess000000000000000003",
+            "@guest_0000000000000003:example.com",
+            "stored-token-3",
+            "pw-3",
+            created_at(),
+        );
+        let active_guest = guest(
+            &active,
+            "sess000000000000000004",
+            "@guest_0000000000000004:example.com",
+            "stored-token-4",
+            "pw-4",
+            created_at(),
+        );
+        for stored in [&first_guest, &second_guest, &third_guest, &active_guest] {
+            fx.guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+
+        // Act
+        let processed = fx
+            .use_case
+            .execute(created_at() + TimeDelta::seconds(600))
+            .await
+            .expect("sweep should succeed");
+
+        // Assert
+        assert_eq!(processed, 2);
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::Deactivate {
+                    user: first_guest.user.clone(),
+                    token: first_guest.token.clone(),
+                    password: first_guest.password.clone(),
+                },
+                Call::Deactivate {
+                    user: second_guest.user.clone(),
+                    token: second_guest.token.clone(),
+                    password: second_guest.password.clone(),
+                },
+                Call::Deactivate {
+                    user: third_guest.user.clone(),
+                    token: third_guest.token.clone(),
+                    password: third_guest.password.clone(),
+                },
+            ]
+        );
+        assert!(
+            fx.guests
+                .find_by_session_and_link(&active_guest.session, &active.id)
+                .await
+                .expect("lookup should succeed")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_leave_active_link_guests_alone() {
+        // Arrange
+        let fx = fixture();
+        let active = link(
+            "!active:example.com",
+            "link000000000000000001",
+            created_at(),
+            3_600,
+        );
+        fx.links
+            .insert(&active)
+            .await
+            .expect("link insert should succeed");
+        let active_guest = guest(
+            &active,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        fx.guests
+            .insert(&active_guest)
+            .await
+            .expect("guest insert should succeed");
+
+        // Act
+        let processed = fx
+            .use_case
+            .execute(created_at() + TimeDelta::seconds(60))
+            .await
+            .expect("sweep should succeed");
+
+        // Assert
+        assert_eq!(processed, 0);
+        assert!(fx.homeserver.calls().await.is_empty());
+        assert_eq!(
+            fx.guests
+                .find_by_session_and_link(&active_guest.session, &active.id)
+                .await
+                .expect("lookup should succeed"),
+            Some(active_guest)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_continue_sweeping_when_guest_deactivation_fails() {
+        // Arrange
+        let fx = fixture();
+        let expired = link(
+            "!expired:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        fx.links
+            .insert(&expired)
+            .await
+            .expect("link insert should succeed");
+        let first_guest = guest(
+            &expired,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let second_guest = guest(
+            &expired,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at() + TimeDelta::seconds(1),
+        );
+        for stored in [&first_guest, &second_guest] {
+            fx.guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        fx.homeserver
+            .set_failure(
+                Operation::Deactivate,
+                HomeserverError::Api {
+                    status: 401,
+                    body: "M_UNKNOWN_TOKEN".to_owned(),
+                },
+            )
+            .await;
+
+        // Act
+        let processed = fx
+            .use_case
+            .execute(created_at() + TimeDelta::seconds(600))
+            .await
+            .expect("sweep should succeed even when deactivation fails");
+
+        // Assert: same number of processed links despite deactivation failures.
+        assert_eq!(processed, 1);
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::Deactivate {
+                    user: first_guest.user.clone(),
+                    token: first_guest.token.clone(),
+                    password: first_guest.password.clone(),
+                },
+                Call::Login {
+                    user: first_guest.user.clone(),
+                },
+                Call::Deactivate {
+                    user: first_guest.user.clone(),
+                    token: AccessToken::parse("fake-access-token-1")
+                        .expect("fake token should parse"),
+                    password: first_guest.password.clone(),
+                },
+                Call::Deactivate {
+                    user: second_guest.user.clone(),
+                    token: second_guest.token.clone(),
+                    password: second_guest.password.clone(),
+                },
+                Call::Login {
+                    user: second_guest.user.clone(),
+                },
+                Call::Deactivate {
+                    user: second_guest.user.clone(),
+                    token: AccessToken::parse("fake-access-token-2")
+                        .expect("fake token should parse"),
+                    password: second_guest.password.clone(),
+                },
+            ]
+        );
+    }
+}
