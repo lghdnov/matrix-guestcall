@@ -161,23 +161,27 @@ impl LinkRepository for SqliteLinks {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<(Link, Vec<Guest>)>, RepoError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {LINK_COLUMNS} FROM links WHERE status = 'active'"
-        ))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage_error)?;
-        let mut expired = Vec::new();
+        let rows = sqlx::query(&format!("SELECT {LINK_COLUMNS} FROM links"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage_error)?;
+        let mut candidates = Vec::new();
         for row in &rows {
             let link = map_link(row)?;
-            if matches!(link.is_usable(now), LinkUsable::No(Reason::Expired)) {
-                expired.push(link);
+            let needs_sweep = match link.status {
+                LinkStatus::Active => {
+                    matches!(link.is_usable(now), LinkUsable::No(Reason::Expired))
+                }
+                LinkStatus::Revoked => true,
+            };
+            if needs_sweep {
+                candidates.push(link);
             }
         }
-        expired.sort_by_key(|link| (link.created_at, link.id.0));
+        candidates.sort_by_key(|link| (link.created_at, link.id.0));
 
-        let mut result = Vec::with_capacity(expired.len());
-        for link in expired {
+        let mut result = Vec::with_capacity(candidates.len());
+        for link in candidates {
             let guest_rows = sqlx::query(&format!(
                 "SELECT {GUEST_COLUMNS} FROM guests WHERE link_id = ?"
             ))
@@ -193,10 +197,14 @@ impl LinkRepository for SqliteLinks {
                     guests.push(guest);
                 }
             }
-            // A link whose guests were all swept is excluded; a link that never
-            // had guests keeps reporting an empty guest list.
-            if !guest_rows.is_empty() && guests.is_empty() {
-                continue;
+            if guests.is_empty() {
+                // An expired active link that never had guests keeps reporting
+                // an empty guest list; a revoked link with no unswept guests or
+                // a link whose guests were all swept is excluded.
+                let keep_empty = link.status == LinkStatus::Active && guest_rows.is_empty();
+                if !keep_empty {
+                    continue;
+                }
             }
             guests.sort_by_key(|guest| (guest.created_at, guest.id.0));
             result.push((link, guests));
@@ -859,6 +867,10 @@ mod tests {
         ] {
             guests.insert(stored).await.expect("insert should succeed");
         }
+        guests
+            .mark_swept(&revoked_guest.id)
+            .await
+            .expect("mark swept should succeed");
 
         // Act: before expiry nothing is swept
         let before_expiry = links
@@ -936,6 +948,105 @@ mod tests {
             .expect("mark swept should succeed");
         let all_swept = links
             .expired_with_guests(now)
+            .await
+            .expect("sweep query should succeed");
+
+        // Assert
+        assert!(all_swept.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_list_revoked_links_with_unswept_guests() {
+        // Arrange
+        let db = test_db().await;
+        let links = SqliteLinks::new(db.pool.clone());
+        let guests = SqliteGuests::new(db.pool.clone());
+        let created = created_at();
+        let mut revoked = link(
+            "!revoked:example.com",
+            "link000000000000000001",
+            created,
+            3_600,
+            5,
+        );
+        revoked.revoke();
+        let mut revoked_swept = link(
+            "!revoked-swept:example.com",
+            "link000000000000000002",
+            created,
+            3_600,
+            5,
+        );
+        revoked_swept.revoke();
+        let mut revoked_empty = link(
+            "!revoked-empty:example.com",
+            "link000000000000000003",
+            created,
+            3_600,
+            5,
+        );
+        revoked_empty.revoke();
+        let active = link(
+            "!active:example.com",
+            "link000000000000000004",
+            created,
+            3_600,
+            5,
+        );
+        for stored in [&revoked, &revoked_swept, &revoked_empty, &active] {
+            links.insert(stored).await.expect("insert should succeed");
+        }
+        let unswept_guest = guest(
+            &revoked,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created,
+        );
+        let swept_guest = guest(
+            &revoked_swept,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created,
+        );
+        let active_guest = guest(
+            &active,
+            "sess000000000000000003",
+            "@guest_0000000000000003:example.com",
+            "stored-token-3",
+            "pw-3",
+            created,
+        );
+        for stored in [&unswept_guest, &swept_guest, &active_guest] {
+            guests.insert(stored).await.expect("insert should succeed");
+        }
+        guests
+            .mark_swept(&swept_guest.id)
+            .await
+            .expect("mark swept should succeed");
+
+        // Act
+        let unswept = links
+            .expired_with_guests(created)
+            .await
+            .expect("sweep query should succeed");
+
+        // Assert
+        assert_eq!(
+            unswept,
+            vec![(revoked.clone(), vec![unswept_guest.clone()])]
+        );
+
+        // Act: once the remaining guest is swept the revoked link disappears
+        guests
+            .mark_swept(&unswept_guest.id)
+            .await
+            .expect("mark swept should succeed");
+        let all_swept = links
+            .expired_with_guests(created)
             .await
             .expect("sweep query should succeed");
 

@@ -7,7 +7,8 @@ use chrono::{DateTime, Utc};
 use crate::app::deactivation::deactivate_guest;
 use crate::app::ports::{GuestRepository, HomeserverPort, LinkRepository, RepoError};
 
-/// Deactivates every guest of every expired link at a point in time.
+/// Deactivates every guest of every expired link and of revoked links that
+/// still have unswept guests.
 pub struct DeactivateExpired {
     homeserver: Arc<dyn HomeserverPort>,
     links: Arc<dyn LinkRepository>,
@@ -28,12 +29,13 @@ impl DeactivateExpired {
         }
     }
 
-    /// Sweeps expired links at `now`, deactivates all their unswept guests and
-    /// returns the number of expired links processed. Guest deactivation is
-    /// best-effort per guest: one failure does not abort the sweep. Each guest
-    /// is marked swept after its deactivation attempt; `mark_swept` failures
-    /// are warn-logged and the first one is returned only after every guest
-    /// was attempted.
+    /// Sweeps links that need cleanup at `now` — expired active links and
+    /// revoked links with unswept guests (such as a guest minted concurrently
+    /// with a revoke) — deactivates all their unswept guests and returns the
+    /// number of links processed. Guest deactivation is best-effort per guest:
+    /// one failure does not abort the sweep. Each guest is marked swept after
+    /// its deactivation attempt; `mark_swept` failures are warn-logged and the
+    /// first one is returned only after every guest was attempted.
     pub async fn execute(&self, now: DateTime<Utc>) -> Result<usize, RepoError> {
         let expired = self.links.expired_with_guests(now).await?;
         let processed_links = expired.len();
@@ -498,6 +500,86 @@ mod tests {
         );
         assert!(!guests.is_swept(&first_guest.id).await);
         assert!(guests.is_swept(&second_guest.id).await);
+    }
+
+    #[tokio::test]
+    async fn should_deactivate_guests_of_revoked_links_with_unswept_guests() {
+        // Arrange
+        let fx = fixture();
+        let mut revoked = link(
+            "!revoked:example.com",
+            "link000000000000000001",
+            created_at(),
+            3_600,
+        );
+        revoked.revoke();
+        let mut revoked_swept = link(
+            "!revoked-swept:example.com",
+            "link000000000000000002",
+            created_at(),
+            3_600,
+        );
+        revoked_swept.revoke();
+        for stored in [&revoked, &revoked_swept] {
+            fx.links
+                .insert(stored)
+                .await
+                .expect("link insert should succeed");
+        }
+        let unswept_guest = guest(
+            &revoked,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let swept_guest = guest(
+            &revoked_swept,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at(),
+        );
+        for stored in [&unswept_guest, &swept_guest] {
+            fx.guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        fx.guests
+            .mark_swept(&swept_guest.id)
+            .await
+            .expect("mark swept should succeed");
+
+        // Act: sweep before the revoked link's TTL would have expired
+        let processed = fx
+            .use_case
+            .execute(created_at())
+            .await
+            .expect("sweep should succeed");
+        let calls = fx.homeserver.calls().await;
+
+        // Assert
+        assert_eq!(processed, 1);
+        assert_eq!(
+            calls,
+            vec![Call::Deactivate {
+                user: unswept_guest.user.clone(),
+                token: unswept_guest.token.clone(),
+                password: unswept_guest.password.clone(),
+            }]
+        );
+        assert!(fx.guests.is_swept(&unswept_guest.id).await);
+
+        let second = fx
+            .use_case
+            .execute(created_at())
+            .await
+            .expect("sweep should succeed");
+        assert_eq!(second, 0);
+        assert_eq!(fx.homeserver.calls().await, calls);
     }
 
     #[tokio::test]

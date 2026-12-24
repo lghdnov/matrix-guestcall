@@ -528,6 +528,7 @@ impl HomeserverPort for FakeHomeserver {
 /// A standalone `InMemoryLinks::new()` reports expired links with no guests.
 /// Guests marked swept through a shared [`InMemoryGuests`] are omitted from
 /// `expired_with_guests`, and links whose guests were all swept are dropped.
+/// Revoked links are listed only while they still have unswept guests.
 pub struct InMemoryLinks {
     links: Mutex<HashMap<LinkId, Link>>,
     guests: Arc<Mutex<HashMap<GuestId, Guest>>>,
@@ -598,13 +599,18 @@ impl LinkRepository for InMemoryLinks {
         let links = self.links.lock().await;
         let guest_store = self.guests.lock().await;
         let swept = self.swept.lock().await;
-        let mut expired: Vec<Link> = links
+        let mut candidates: Vec<Link> = links
             .values()
-            .filter(|link| matches!(link.is_usable(now), LinkUsable::No(Reason::Expired)))
+            .filter(|link| match link.status {
+                LinkStatus::Active => {
+                    matches!(link.is_usable(now), LinkUsable::No(Reason::Expired))
+                }
+                LinkStatus::Revoked => true,
+            })
             .cloned()
             .collect();
-        expired.sort_by_key(|link| (link.created_at, link.id.0));
-        let expired_with_guests = expired
+        candidates.sort_by_key(|link| (link.created_at, link.id.0));
+        let expired_with_guests = candidates
             .into_iter()
             .filter_map(|link| {
                 let existing = guest_store
@@ -617,6 +623,9 @@ impl LinkRepository for InMemoryLinks {
                     .cloned()
                     .collect();
                 if existing > 0 && guests.is_empty() {
+                    return None;
+                }
+                if link.status == LinkStatus::Revoked && guests.is_empty() {
                     return None;
                 }
                 guests.sort_by_key(|guest| (guest.created_at, guest.id.0));
@@ -1195,6 +1204,88 @@ mod tests {
         assert!(
             links
                 .expired_with_guests(at(1_100))
+                .await
+                .expect("sweep query should succeed")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_links_includes_revoked_link_with_unswept_guest() {
+        let guests = InMemoryGuests::new();
+        let links = InMemoryLinks::with_guests(&guests);
+        let created = at(1_000);
+        let mut revoked = Link::new(
+            room("!revoked:example.com"),
+            LinkToken::parse("link000000000000000001").expect("valid token"),
+            created,
+            Duration::from_secs(3_600),
+            5,
+        );
+        revoked.revoke();
+        let mut revoked_swept = Link::new(
+            room("!revoked-swept:example.com"),
+            LinkToken::parse("link000000000000000002").expect("valid token"),
+            created,
+            Duration::from_secs(3_600),
+            5,
+        );
+        revoked_swept.revoke();
+        let mut revoked_empty = Link::new(
+            room("!revoked-empty:example.com"),
+            LinkToken::parse("link000000000000000003").expect("valid token"),
+            created,
+            Duration::from_secs(3_600),
+            5,
+        );
+        revoked_empty.revoke();
+        for stored in [&revoked, &revoked_swept, &revoked_empty] {
+            links.insert(stored).await.expect("insert should succeed");
+        }
+        let unswept_guest = Guest::new(
+            revoked.id,
+            SessionId::parse("sess000000000000000001").expect("valid session"),
+            user("@guest_0123456789abcdef:example.com"),
+            AccessToken::parse("fake-access-token-1").expect("valid access token"),
+            GuestPassword::new("pw-1"),
+            created,
+        );
+        let swept_guest = Guest::new(
+            revoked_swept.id,
+            SessionId::parse("sess000000000000000002").expect("valid session"),
+            user("@guest_fedcba9876543210:example.com"),
+            AccessToken::parse("fake-access-token-2").expect("valid access token"),
+            GuestPassword::new("pw-2"),
+            created,
+        );
+        guests
+            .insert(&unswept_guest)
+            .await
+            .expect("insert should succeed");
+        guests
+            .insert(&swept_guest)
+            .await
+            .expect("insert should succeed");
+        guests
+            .mark_swept(&swept_guest.id)
+            .await
+            .expect("mark swept should succeed");
+
+        assert_eq!(
+            links
+                .expired_with_guests(created)
+                .await
+                .expect("sweep query should succeed"),
+            vec![(revoked.clone(), vec![unswept_guest.clone()])]
+        );
+
+        guests
+            .mark_swept(&unswept_guest.id)
+            .await
+            .expect("mark swept should succeed");
+        assert!(
+            links
+                .expired_with_guests(created)
                 .await
                 .expect("sweep query should succeed")
                 .is_empty()

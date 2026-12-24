@@ -103,9 +103,12 @@ pub trait LinkRepository: Send + Sync {
     async fn find_active_by_room(&self, room: &RoomId) -> Result<Option<Link>, RepoError>;
     /// Persists link state changes such as revocation.
     async fn save(&self, link: &Link) -> Result<(), RepoError>;
-    /// Lists expired active links together with the guests that have not yet
-    /// been attempted by the sweep. Links whose guests were all attempted are
-    /// omitted.
+    /// Lists links that need a sweep at `now`, each with its guests that have
+    /// not yet been attempted: expired active links (including those with no
+    /// guests) and revoked links that still have unswept guests. The revoked
+    /// arm closes the revoke/mint race by catching guests inserted after a
+    /// revoke snapshot. Revoked links without unswept guests and links whose
+    /// guests were all attempted are omitted.
     async fn expired_with_guests(
         &self,
         now: DateTime<Utc>,
