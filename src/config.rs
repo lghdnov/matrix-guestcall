@@ -32,8 +32,15 @@ pub struct Config {
     pub bind: SocketAddr,
     /// External base URL used to build guest links (`GUESTCALL_PUBLIC_URL`).
     pub public_url: Url,
-    /// Base URL of the Matrix homeserver (`GUESTCALL_HOMESERVER_URL`).
+    /// Base URL of the homeserver used by the server-side adapter
+    /// (`GUESTCALL_HOMESERVER_URL`); may be an internal container address.
     pub homeserver_url: String,
+    /// Browser-reachable homeserver base URL returned to guest clients
+    /// (`GUESTCALL_PUBLIC_HOMESERVER_URL`); defaults to `homeserver_url` when
+    /// unset (local development). The split matters because the adapter
+    /// reaches the homeserver from inside the container while guest browsers
+    /// must reach a public `https://` URL.
+    pub public_homeserver_url: String,
     /// Matrix server name (`GUESTCALL_SERVER_NAME`).
     pub server_name: String,
     /// Appservice token (`GUESTCALL_AS_TOKEN`); never logged.
@@ -90,6 +97,14 @@ impl Config {
         }
 
         let homeserver_url = required(vars, "GUESTCALL_HOMESERVER_URL")?;
+        let public_homeserver_url = match lookup(vars, "GUESTCALL_PUBLIC_HOMESERVER_URL") {
+            Some(_) => {
+                let raw = value(vars, "GUESTCALL_PUBLIC_HOMESERVER_URL", None)?;
+                validate_http_url("GUESTCALL_PUBLIC_HOMESERVER_URL", raw)?;
+                raw.to_owned()
+            }
+            None => homeserver_url.clone(),
+        };
         let server_name = required(vars, "GUESTCALL_SERVER_NAME")?;
         let as_token = required(vars, "GUESTCALL_AS_TOKEN")?;
         let hs_token = required(vars, "GUESTCALL_HS_TOKEN")?;
@@ -123,6 +138,7 @@ impl Config {
             bind,
             public_url,
             homeserver_url,
+            public_homeserver_url,
             server_name,
             as_token,
             hs_token,
@@ -168,6 +184,14 @@ fn required(vars: &BTreeMap<String, String>, var: &'static str) -> Result<String
     Ok(value(vars, var, None)?.to_owned())
 }
 
+fn validate_http_url(var: &'static str, raw: &str) -> Result<(), ConfigError> {
+    let parsed = Url::parse(raw).map_err(|err| invalid(var, &err.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid(var, "scheme must be http or https"));
+    }
+    Ok(())
+}
+
 fn parse_value<T>(
     var: &'static str,
     raw: &str,
@@ -209,10 +233,11 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
 
-    const ALL_VARS: [&str; 13] = [
+    const ALL_VARS: [&str; 14] = [
         "GUESTCALL_BIND",
         "GUESTCALL_PUBLIC_URL",
         "GUESTCALL_HOMESERVER_URL",
+        "GUESTCALL_PUBLIC_HOMESERVER_URL",
         "GUESTCALL_SERVER_NAME",
         "GUESTCALL_AS_TOKEN",
         "GUESTCALL_HS_TOKEN",
@@ -283,6 +308,10 @@ mod tests {
         set_env("GUESTCALL_BIND", "127.0.0.1:9090");
         set_env("GUESTCALL_PUBLIC_URL", "https://guest.example.com");
         set_env("GUESTCALL_HOMESERVER_URL", "http://homeserver:6167");
+        set_env(
+            "GUESTCALL_PUBLIC_HOMESERVER_URL",
+            "https://matrix.example.com",
+        );
         set_env("GUESTCALL_SERVER_NAME", "example.com");
         set_env("GUESTCALL_AS_TOKEN", "as-secret");
         set_env("GUESTCALL_HS_TOKEN", "hs-secret");
@@ -299,6 +328,7 @@ mod tests {
         assert_eq!(config.bind, SocketAddr::from(([127, 0, 0, 1], 9090)));
         assert_eq!(config.public_url.as_str(), "https://guest.example.com/");
         assert_eq!(config.homeserver_url, "http://homeserver:6167");
+        assert_eq!(config.public_homeserver_url, "https://matrix.example.com");
         assert_eq!(config.server_name, "example.com");
         assert_eq!(config.as_token, "as-secret");
         assert_eq!(config.hs_token, "hs-secret");
@@ -321,6 +351,7 @@ mod tests {
         assert_eq!(config.bind, SocketAddr::from(([0, 0, 0, 0], 8080)));
         assert_eq!(config.public_url.as_str(), "https://guest.example.com/");
         assert_eq!(config.homeserver_url, "http://localhost:6167");
+        assert_eq!(config.public_homeserver_url, "http://localhost:6167");
         assert_eq!(config.server_name, "example.com");
         assert_eq!(config.as_token, "as-secret");
         assert_eq!(config.hs_token, "hs-secret");
@@ -331,6 +362,55 @@ mod tests {
         assert_eq!(config.static_dir, PathBuf::from("./frontend/dist"));
         assert_eq!(config.join_rate_limit, 10);
         assert_eq!(config.sweep_interval, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn should_fallback_public_homeserver_url_to_homeserver_url() {
+        let _env = lock_env();
+        set_required_env();
+        set_env("GUESTCALL_HOMESERVER_URL", "http://tuwunel:6167");
+        remove_env("GUESTCALL_PUBLIC_HOMESERVER_URL");
+
+        let config = Config::from_env().expect("missing optional public url should fall back");
+
+        assert_eq!(config.homeserver_url, "http://tuwunel:6167");
+        assert_eq!(config.public_homeserver_url, "http://tuwunel:6167");
+    }
+
+    #[test]
+    fn should_use_explicit_public_homeserver_url() {
+        let _env = lock_env();
+        set_required_env();
+        set_env("GUESTCALL_HOMESERVER_URL", "http://tuwunel:6167");
+        set_env(
+            "GUESTCALL_PUBLIC_HOMESERVER_URL",
+            "https://matrix.example.com",
+        );
+
+        let config = Config::from_env().expect("explicit public homeserver url should parse");
+
+        assert_eq!(config.homeserver_url, "http://tuwunel:6167");
+        assert_eq!(config.public_homeserver_url, "https://matrix.example.com");
+    }
+
+    #[test]
+    fn should_reject_invalid_public_homeserver_url() {
+        let _env = lock_env();
+        for invalid in ["", "not a url", "ftp://matrix.example.com"] {
+            clear_env();
+            set_required_env();
+            set_env("GUESTCALL_PUBLIC_HOMESERVER_URL", invalid);
+
+            match Config::from_env() {
+                Err(ConfigError::Invalid { var, .. }) => {
+                    assert_eq!(var, "GUESTCALL_PUBLIC_HOMESERVER_URL")
+                }
+                Err(other) => {
+                    panic!("expected Invalid(GUESTCALL_PUBLIC_HOMESERVER_URL), got {other}")
+                }
+                Ok(_) => panic!("expected Invalid(GUESTCALL_PUBLIC_HOMESERVER_URL), got Ok"),
+            }
+        }
     }
 
     #[test]

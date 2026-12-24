@@ -326,6 +326,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().expect("valid bind address"),
             public_url: Url::parse("https://guest.example.com/").expect("valid public url"),
             homeserver_url: "http://localhost:6167".to_owned(),
+            public_homeserver_url: "http://localhost:6167".to_owned(),
             server_name: "example.com".to_owned(),
             as_token: "as-secret-token".to_owned(),
             hs_token: HS_TOKEN.to_owned(),

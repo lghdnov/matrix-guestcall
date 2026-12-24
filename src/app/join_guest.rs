@@ -95,18 +95,19 @@ pub struct JoinGuest {
     links: Arc<dyn LinkRepository>,
     clock: Arc<dyn Clock>,
     tokens: Arc<dyn TokenGenerator>,
-    homeserver_url: String,
+    public_homeserver_url: String,
 }
 
 impl JoinGuest {
-    /// Creates the use case from its ports and the public homeserver client URL.
+    /// Creates the use case from its ports and the browser-facing public
+    /// homeserver URL returned in [`JoinOutcome::homeserver`].
     pub fn new(
         homeserver: Arc<dyn HomeserverPort>,
         guests: Arc<dyn GuestRepository>,
         links: Arc<dyn LinkRepository>,
         clock: Arc<dyn Clock>,
         tokens: Arc<dyn TokenGenerator>,
-        homeserver_url: String,
+        public_homeserver_url: String,
     ) -> Self {
         Self {
             homeserver,
@@ -114,7 +115,7 @@ impl JoinGuest {
             links,
             clock,
             tokens,
-            homeserver_url,
+            public_homeserver_url,
         }
     }
 
@@ -170,7 +171,7 @@ impl JoinGuest {
             user: user.clone(),
             room: room.clone(),
             token: token.clone(),
-            homeserver: self.homeserver_url.clone(),
+            homeserver: self.public_homeserver_url.clone(),
         }
     }
 

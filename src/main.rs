@@ -83,7 +83,7 @@ async fn main() -> ExitCode {
 async fn run(config: Config) -> Result<(), StartupError> {
     let bind = config.bind;
     let sweep_interval = config.sweep_interval;
-    let homeserver_url = config.homeserver_url.clone();
+    let public_homeserver_url = config.public_homeserver_url.clone();
 
     let pool = connect(&sqlite_url(&config.db_path)).await?;
     let bot_user = MatrixUserId::parse(&format!("@{BOT_LOCALPART}:{}", config.server_name))?;
@@ -127,7 +127,7 @@ async fn run(config: Config) -> Result<(), StartupError> {
         links.clone(),
         clock,
         tokens.clone(),
-        homeserver_url,
+        public_homeserver_url,
     ));
     let sweep = Arc::new(DeactivateExpired::new(homeserver.clone(), links, guests));
 

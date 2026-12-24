@@ -83,7 +83,8 @@ impl Fixture {
         let cfg = Config {
             bind: "127.0.0.1:0".parse().expect("valid bind address"),
             public_url: Url::parse("https://guest.example.com/").expect("valid public url"),
-            homeserver_url: HOMESERVER_URL.to_owned(),
+            homeserver_url: "http://tuwunel:6167".to_owned(),
+            public_homeserver_url: HOMESERVER_URL.to_owned(),
             server_name: "example.com".to_owned(),
             as_token: "as-secret-token".to_owned(),
             hs_token: "hs-secret-token".to_owned(),
@@ -117,7 +118,7 @@ impl Fixture {
             link_repo,
             clock_port,
             token_port.clone(),
-            cfg.homeserver_url.clone(),
+            cfg.public_homeserver_url.clone(),
         ));
         let state = AppState {
             cfg: Arc::new(cfg),

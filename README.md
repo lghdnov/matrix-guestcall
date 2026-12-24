@@ -96,7 +96,8 @@ files in production and never commit them.
 | --- | --- | --- | --- | --- |
 | `GUESTCALL_BIND` | socket address | no | `0.0.0.0:8080` | Address and port the HTTP server listens on. |
 | `GUESTCALL_PUBLIC_URL` | `http`/`https` URL | **yes** | — | External base URL used to build guest links (`<url>/g/<token>`). |
-| `GUESTCALL_HOMESERVER_URL` | string (URL) | **yes** | — | Base URL of the Tuwunel homeserver used for Client-Server API calls. Production uses `https://`. |
+| `GUESTCALL_HOMESERVER_URL` | string (URL) | **yes** | — | Base URL of the Tuwunel homeserver used by the appservice's server-side adapter for Client-Server API calls (may be an internal container address). Production uses `https://`. |
+| `GUESTCALL_PUBLIC_HOMESERVER_URL` | `http`/`https` URL | no | value of `GUESTCALL_HOMESERVER_URL` | Homeserver base URL returned to guest browsers (`JoinOutcome.homeserver`, passed to the SPA as `baseUrl`). Must be reachable from the public internet; defaults to `GUESTCALL_HOMESERVER_URL` when unset (local development). |
 | `GUESTCALL_SERVER_NAME` | string | **yes** | — | Matrix server name; the bot is `@guestcall:<server_name>`. |
 | `GUESTCALL_AS_TOKEN` | string (secret) | **yes** | — | Appservice token, authenticates appservice → homeserver requests. |
 | `GUESTCALL_HS_TOKEN` | string (secret) | **yes** | — | Homeserver token, authenticates incoming appservice transactions. |
