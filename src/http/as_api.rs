@@ -139,9 +139,13 @@ async fn process_event(state: &AppState, event: &Value) {
     let Some(event_type) = event.get("type").and_then(Value::as_str) else {
         return;
     };
+    if event_type == "m.room.member" {
+        handle_membership_event(state, event).await;
+        return;
+    }
     if event_type != "m.room.message" {
-        // State events (including org.matrix.msc3401.call.member) are ignored:
-        // join-time call_state reads are authoritative.
+        // Other state events (including org.matrix.msc3401.call.member) are
+        // ignored: join-time call_state reads are authoritative.
         return;
     }
     if event.get("state_key").is_some() {
@@ -180,6 +184,61 @@ async fn process_event(state: &AppState, event: &Value) {
     match command {
         Command::Create => handle_create(state, &room, &sender).await,
         Command::Revoke => handle_revoke(state, &room).await,
+    }
+}
+
+async fn handle_membership_event(state: &AppState, event: &Value) {
+    let Some(state_key) = event.get("state_key").and_then(Value::as_str) else {
+        return;
+    };
+    if state_key != state.bot_user.as_str() {
+        return;
+    }
+    let Some(membership) = event
+        .get("content")
+        .and_then(|content| content.get("membership"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    if membership != "invite" {
+        // The bot's own leave/ban events need no action.
+        return;
+    }
+    let Some(room_raw) = event.get("room_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(room) = RoomId::parse(room_raw) else {
+        tracing::warn!(room = %room_raw, "ignoring room invite with invalid room id");
+        return;
+    };
+    let Some(sender_raw) = event.get("sender").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(sender) = MatrixUserId::parse(sender_raw) else {
+        tracing::warn!(sender = %sender_raw, "ignoring room invite with invalid sender id");
+        return;
+    };
+    if sender.is_guest_namespace() {
+        return;
+    }
+
+    match state.homeserver.join(&room, &state.bot_user).await {
+        Ok(()) => {
+            tracing::info!(
+                room = %room.as_str(),
+                sender = %sender.as_str(),
+                "accepted room invite"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                room = %room.as_str(),
+                sender = %sender.as_str(),
+                "failed to accept room invite"
+            );
+        }
     }
 }
 
@@ -418,6 +477,16 @@ mod tests {
             "room_id": room_id,
             "sender": sender,
             "content": {"msgtype": msgtype, "body": body},
+        })
+    }
+
+    fn member_event(sender: &str, state_key: &str, membership: &str) -> Value {
+        json!({
+            "type": "m.room.member",
+            "room_id": ROOM,
+            "sender": sender,
+            "state_key": state_key,
+            "content": {"membership": membership},
         })
     }
 
@@ -1096,6 +1165,97 @@ mod tests {
                 .await
                 .expect("lookup should succeed")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_accept_room_invite_for_bot() {
+        // Arrange
+        let fx = Fixture::new().await;
+        let payload = txn(vec![member_event(ALICE, BOT, "invite")]);
+
+        // Act
+        let (status, body) = send(&fx.router, put_txn("txn-bot-invite", &payload)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![Call::Join {
+                room: room(),
+                user: user(BOT),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_ignore_invite_from_guest_sender() {
+        // Arrange
+        let fx = Fixture::new().await;
+        let payload = txn(vec![member_event(GUEST, BOT, "invite")]);
+
+        // Act
+        let (status, body) = send(&fx.router, put_txn("txn-guest-invite", &payload)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+        assert!(fx.homeserver.calls().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_keep_ignoring_other_state_events() {
+        // Arrange
+        let fx = Fixture::new().await;
+        let payload = txn(vec![
+            json!({
+                "type": "org.matrix.msc3401.call.member",
+                "state_key": ALICE,
+                "room_id": ROOM,
+                "sender": ALICE,
+                "content": {"membership": "join"},
+            }),
+            member_event(ALICE, BOT, "leave"),
+            member_event(ALICE, BOT, "ban"),
+        ]);
+
+        // Act
+        let (status, body) = send(&fx.router, put_txn("txn-other-state", &payload)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+        assert!(fx.homeserver.calls().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_not_fail_transaction_when_join_fails() {
+        // Arrange
+        let fx = Fixture::new().await;
+        fx.homeserver
+            .set_failure(
+                Operation::Join,
+                HomeserverError::Api {
+                    status: 500,
+                    body: "M_UNKNOWN".to_owned(),
+                },
+            )
+            .await;
+        let payload = txn(vec![member_event(ALICE, BOT, "invite")]);
+
+        // Act
+        let (status, body) = send(&fx.router, put_txn("txn-join-fail", &payload)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![Call::Join {
+                room: room(),
+                user: user(BOT),
+            }]
         );
     }
 

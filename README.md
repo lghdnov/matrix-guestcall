@@ -116,7 +116,10 @@ emit JSON logs, debug builds emit human-readable logs.
 ## Bot usage
 
 1. Invite the bot user `@guestcall:<server>` to the room. The bot must be a
-   room member for room events to reach the appservice.
+   room member for room events to reach the appservice. The bot auto-accepts
+   room invites from non-guest users. Invites sent before this behavior was
+   deployed stay pending: kick the invited bot from the room, then invite it
+   again.
 2. Make sure the bot has enough power level. The bot checks its own rights
    before creating a link, and refuses with a room reply if it cannot invite.
    In rooms using the `public_chat` preset, `invite` and the call-member state
