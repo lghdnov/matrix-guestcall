@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::RawQuery;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
@@ -25,7 +26,8 @@ use subtle::ConstantTimeEq;
 use url::form_urlencoded;
 
 use crate::app::create_link::{CreateLink, CreateLinkError, CreateLinkRequest};
-use crate::app::ports::HomeserverPort;
+use crate::app::join_guest::JoinGuest;
+use crate::app::ports::{HomeserverPort, TokenGenerator};
 use crate::app::revoke_link::{RevokeError, RevokeLink};
 use crate::config::Config;
 use crate::domain::ids::{MatrixUserId, RoomId};
@@ -38,6 +40,11 @@ const USERS_ROUTE: &str = "/_matrix/app/v1/users/{user_id}";
 const ROOMS_ROUTE: &str = "/_matrix/app/v1/rooms/{room_id}";
 /// Generic room reply for internal failures; details stay in logs.
 const INTERNAL_ERROR_REPLY: &str = "Internal error, please check the service logs.";
+/// Request body cap for appservice transactions. Homeserver transaction
+/// batches can grow well past axum's 2 MiB default (long-lived rooms queue
+/// events while the appservice is unreachable), so the limit is raised to
+/// make oversized batches fail explicitly rather than silently truncating.
+const MAX_TRANSACTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Shared state for the appservice HTTP API.
 #[derive(Clone)]
@@ -54,6 +61,10 @@ pub struct AppState {
     pub pool: SqlitePool,
     /// Bot's own Matrix user id, used to ignore its echoed messages.
     pub bot_user: MatrixUserId,
+    /// Guest join use case backing the browser API.
+    pub join_guest: Arc<JoinGuest>,
+    /// Token generator used to mint opaque browser session ids.
+    pub tokens: Arc<dyn TokenGenerator>,
 }
 
 /// Builds the appservice HTTP router.
@@ -62,6 +73,7 @@ pub fn as_api_router(state: AppState) -> Router {
         .route(TRANSACTIONS_ROUTE, put(put_transaction))
         .route(USERS_ROUTE, get(get_query))
         .route(ROOMS_ROUTE, get(get_query))
+        .layer(DefaultBodyLimit::max(MAX_TRANSACTION_BODY_BYTES))
         .with_state(state)
 }
 
@@ -279,7 +291,8 @@ mod tests {
 
     use super::*;
     use crate::app::create_link::{CreateLink, LinkPolicy};
-    use crate::app::ports::{HomeserverError, LinkRepository, RepoError};
+    use crate::app::join_guest::JoinGuest;
+    use crate::app::ports::{HomeserverError, LinkRepository, RepoError, TokenGenerator};
     use crate::app::revoke_link::RevokeLink;
     use crate::app::testing::{
         Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryGuests, InMemoryLinks,
@@ -356,14 +369,27 @@ mod tests {
             let homeserver = Arc::new(FakeHomeserver::new());
             let links = Arc::new(InMemoryLinks::new());
             let guests = Arc::new(InMemoryGuests::new());
+            let tokens: Arc<dyn TokenGenerator> = Arc::new(FakeTokenGenerator::new());
             let create_link = Arc::new(CreateLink::new(
                 homeserver.clone(),
                 links.clone(),
                 Arc::new(FakeClock::new(created_at())),
-                Arc::new(FakeTokenGenerator::new()),
+                tokens.clone(),
                 link_policy(),
             ));
-            let revoke_link = Arc::new(RevokeLink::new(homeserver.clone(), links.clone(), guests));
+            let revoke_link = Arc::new(RevokeLink::new(
+                homeserver.clone(),
+                links.clone(),
+                guests.clone(),
+            ));
+            let join_guest = Arc::new(JoinGuest::new(
+                homeserver.clone(),
+                guests.clone(),
+                links.clone(),
+                Arc::new(FakeClock::new(created_at())),
+                tokens.clone(),
+                "https://matrix.example.com".to_owned(),
+            ));
             let (pool, dir) = temp_db().await;
             let router = as_api_router(AppState {
                 cfg: Arc::new(make_config()),
@@ -372,6 +398,8 @@ mod tests {
                 homeserver: homeserver.clone(),
                 pool: pool.clone(),
                 bot_user: user(BOT),
+                join_guest,
+                tokens,
             });
             Self {
                 router,
@@ -913,14 +941,27 @@ mod tests {
             failure,
         });
         let guests = Arc::new(InMemoryGuests::new());
+        let tokens: Arc<dyn TokenGenerator> = Arc::new(FakeTokenGenerator::new());
         let create_link = Arc::new(CreateLink::new(
             homeserver.clone(),
             links.clone(),
             Arc::new(FakeClock::new(created_at())),
-            Arc::new(FakeTokenGenerator::new()),
+            tokens.clone(),
             link_policy(),
         ));
-        let revoke_link = Arc::new(RevokeLink::new(homeserver.clone(), links, guests));
+        let revoke_link = Arc::new(RevokeLink::new(
+            homeserver.clone(),
+            links.clone(),
+            guests.clone(),
+        ));
+        let join_guest = Arc::new(JoinGuest::new(
+            homeserver.clone(),
+            guests,
+            links,
+            Arc::new(FakeClock::new(created_at())),
+            tokens.clone(),
+            "https://matrix.example.com".to_owned(),
+        ));
         let (pool, dir) = temp_db().await;
         let router = as_api_router(AppState {
             cfg: Arc::new(make_config()),
@@ -929,6 +970,8 @@ mod tests {
             homeserver: homeserver.clone(),
             pool,
             bot_user: user(BOT),
+            join_guest,
+            tokens,
         });
         (router, homeserver, dir)
     }
@@ -1129,5 +1172,29 @@ mod tests {
         assert_eq!(no_events_status, StatusCode::OK);
         assert_eq!(no_events_body, json!({}));
         assert!(fx.homeserver.calls().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_reject_oversized_transaction_body_with_413() {
+        // Arrange
+        let fx = Fixture::new().await;
+        let oversized = Request::builder()
+            .method("PUT")
+            .uri("/_matrix/app/v1/transactions/txn-oversized")
+            .header(AUTHORIZATION, format!("Bearer {HS_TOKEN}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![b' '; MAX_TRANSACTION_BODY_BYTES + 1]))
+            .expect("request should build");
+
+        // Act
+        let response = fx
+            .router
+            .clone()
+            .oneshot(oversized)
+            .await
+            .expect("router should respond");
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

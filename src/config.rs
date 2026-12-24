@@ -95,6 +95,9 @@ impl Config {
         let hs_token = required(vars, "GUESTCALL_HS_TOKEN")?;
 
         let link_ttl = parse_duration(vars, "GUESTCALL_LINK_TTL", Some("8h"))?;
+        if link_ttl.is_zero() {
+            return Err(invalid("GUESTCALL_LINK_TTL", "must be greater than zero"));
+        }
         let max_guests = parse_positive_u32(vars, "GUESTCALL_MAX_GUESTS", "10")?;
         let create_min_power_level = parse_value(
             "GUESTCALL_CREATE_MIN_POWER_LEVEL",
@@ -109,6 +112,12 @@ impl Config {
         )?);
         let join_rate_limit = parse_positive_u32(vars, "GUESTCALL_JOIN_RATE_LIMIT", "10")?;
         let sweep_interval = parse_duration(vars, "GUESTCALL_SWEEP_INTERVAL", Some("60s"))?;
+        if sweep_interval.is_zero() {
+            return Err(invalid(
+                "GUESTCALL_SWEEP_INTERVAL",
+                "must be greater than zero",
+            ));
+        }
 
         Ok(Self {
             bind,
@@ -392,6 +401,22 @@ mod tests {
             Err(ConfigError::Invalid { var, .. }) => assert_eq!(var, "GUESTCALL_PUBLIC_URL"),
             Err(other) => panic!("expected Invalid(GUESTCALL_PUBLIC_URL), got {other}"),
             Ok(_) => panic!("expected Invalid(GUESTCALL_PUBLIC_URL), got Ok"),
+        }
+    }
+
+    #[test]
+    fn should_reject_zero_durations() {
+        let _env = lock_env();
+        for duration_var in ["GUESTCALL_LINK_TTL", "GUESTCALL_SWEEP_INTERVAL"] {
+            clear_env();
+            set_required_env();
+            set_env(duration_var, "0s");
+
+            match Config::from_env() {
+                Err(ConfigError::Invalid { var, .. }) => assert_eq!(var, duration_var),
+                Err(other) => panic!("expected Invalid({duration_var}), got {other}"),
+                Ok(_) => panic!("expected Invalid({duration_var}), got Ok"),
+            }
         }
     }
 

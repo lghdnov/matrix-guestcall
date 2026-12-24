@@ -13,6 +13,7 @@
 //! error messages.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -31,6 +32,8 @@ const CALL_MEMBER_STATE_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 const POWER_LEVELS_STATE_EVENT_TYPE: &str = "m.room.power_levels";
 const DEFAULT_USERS_DEFAULT_POWER_LEVEL: i64 = 0;
 const DEFAULT_INVITE_POWER_LEVEL: i64 = 50;
+/// Timeout applied to every homeserver HTTP request.
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Adapter for a Tuwunel homeserver over the Matrix client-server API.
 ///
@@ -61,8 +64,22 @@ impl TuwunelHomeserver {
     /// and `bot_user` is the sender used for default appservice-authenticated
     /// requests.
     pub fn new(base_url: impl Into<String>, as_token: String, bot_user: MatrixUserId) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_client(client, base_url, as_token, bot_user)
+    }
+
+    /// Creates the adapter from a preconfigured HTTP client.
+    pub fn with_client(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+        as_token: String,
+        bot_user: MatrixUserId,
+    ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             as_token,
             bot_user,
