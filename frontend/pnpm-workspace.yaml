@@ -1,2 +1,4 @@
+# pnpm 12 enforces a minimum release age for dependencies; vite@8.4.6 is newer
+# than that gate, so it is explicitly excluded (remove once the version ages out).
 minimumReleaseAgeExclude:
   - vite@8.4.6

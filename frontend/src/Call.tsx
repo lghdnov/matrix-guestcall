@@ -25,6 +25,7 @@ import type { MatrixClient } from 'matrix-js-sdk';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { elementCallConfig } from './callConfig';
+import { CallErrorBoundary } from './CallErrorBoundary';
 import type { JoinResponse } from './join';
 
 const CALL_INTENT = UserIntent.JoinExistingCall;
@@ -197,14 +198,16 @@ export default function Call({ client, join }: CallProps) {
       </div>
       {actionError === null ? null : <p role="alert">{actionError}</p>}
       <div className="call-stage">
-        <ElementCall
-          ref={handleRef}
-          client={client}
-          room={room}
-          intent={CALL_INTENT}
-          config={CALL_CONFIG}
-          hostBridge={hostBridge}
-        />
+        <CallErrorBoundary>
+          <ElementCall
+            ref={handleRef}
+            client={client}
+            room={room}
+            intent={CALL_INTENT}
+            config={CALL_CONFIG}
+            hostBridge={hostBridge}
+          />
+        </CallErrorBoundary>
       </div>
     </section>
   );
