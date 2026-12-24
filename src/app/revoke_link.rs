@@ -42,8 +42,9 @@ impl RevokeLink {
 
     /// Marks the room's active link revoked and deactivates every guest of
     /// that link. Guest deactivation is best-effort per guest: one failure
-    /// does not abort the remaining deactivations. Every attempted guest is
-    /// marked swept so expiry sweeps skip it later.
+    /// does not abort the remaining deactivations. Each guest is marked swept
+    /// after its deactivation attempt; `mark_swept` failures are warn-logged
+    /// and the first one is returned only after every guest was attempted.
     pub async fn execute(&self, room: &RoomId) -> Result<(), RevokeError> {
         let Some(mut link) = self.links.find_active_by_room(room).await? else {
             return Err(RevokeError::NoActiveLink);
@@ -51,6 +52,7 @@ impl RevokeLink {
         link.revoke();
         self.links.save(&link).await?;
         let guests = self.guests.list_by_link(&link.id).await?;
+        let mut first_mark_error: Option<RepoError> = None;
         for guest in &guests {
             deactivate_guest(
                 self.homeserver.as_ref(),
@@ -59,7 +61,19 @@ impl RevokeLink {
                 Some(&guest.token),
             )
             .await;
-            self.guests.mark_swept(&guest.id).await?;
+            if let Err(error) = self.guests.mark_swept(&guest.id).await {
+                tracing::warn!(
+                    guest_id = %guest.id.0,
+                    %error,
+                    "could not mark guest swept; continuing with remaining guests"
+                );
+                if first_mark_error.is_none() {
+                    first_mark_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_mark_error {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -76,7 +90,9 @@ mod tests {
 
     use super::*;
     use crate::app::ports::{HomeserverError, RepoError};
-    use crate::app::testing::{Call, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation};
+    use crate::app::testing::{
+        Call, FailingMarkSwept, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation,
+    };
     use crate::domain::call::RoomCallState;
     use crate::domain::guest::{Guest, GuestPassword};
     use crate::domain::ids::{
@@ -530,6 +546,74 @@ mod tests {
             ]
         );
         assert!(guests.is_swept(&first.id).await);
+        assert!(guests.is_swept(&second.id).await);
+    }
+
+    #[tokio::test]
+    async fn should_attempt_all_guests_when_mark_swept_fails_midway() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let links = Arc::new(InMemoryLinks::new());
+        let target = link(&room(), "link000000000000000001");
+        links
+            .insert(&target)
+            .await
+            .expect("link insert should succeed");
+        let first = guest(
+            &target,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let second = guest(
+            &target,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at() + TimeDelta::seconds(1),
+        );
+        let guests = Arc::new(FailingMarkSwept::new(
+            first.id,
+            RepoError::Storage("swept write failed".to_owned()),
+        ));
+        for stored in [&first, &second] {
+            guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        let use_case = RevokeLink::new(homeserver.clone(), links.clone(), guests.clone());
+
+        // Act
+        let error = use_case
+            .execute(&room())
+            .await
+            .expect_err("mark_swept failure should surface after the loop");
+
+        // Assert
+        assert_eq!(
+            error,
+            RevokeError::Repo(RepoError::Storage("swept write failed".to_owned()))
+        );
+        assert_eq!(
+            homeserver.calls().await,
+            vec![
+                Call::Deactivate {
+                    user: first.user.clone(),
+                    token: first.token.clone(),
+                    password: first.password.clone(),
+                },
+                Call::Deactivate {
+                    user: second.user.clone(),
+                    token: second.token.clone(),
+                    password: second.password.clone(),
+                },
+            ]
+        );
+        assert!(!guests.is_swept(&first.id).await);
         assert!(guests.is_swept(&second.id).await);
     }
 

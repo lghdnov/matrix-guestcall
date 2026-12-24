@@ -30,11 +30,14 @@ impl DeactivateExpired {
 
     /// Sweeps expired links at `now`, deactivates all their unswept guests and
     /// returns the number of expired links processed. Guest deactivation is
-    /// best-effort per guest: one failure does not abort the sweep. Each
-    /// attempted guest is marked swept so later sweeps skip it.
+    /// best-effort per guest: one failure does not abort the sweep. Each guest
+    /// is marked swept after its deactivation attempt; `mark_swept` failures
+    /// are warn-logged and the first one is returned only after every guest
+    /// was attempted.
     pub async fn execute(&self, now: DateTime<Utc>) -> Result<usize, RepoError> {
         let expired = self.links.expired_with_guests(now).await?;
         let processed_links = expired.len();
+        let mut first_mark_error: Option<RepoError> = None;
         for (_, guests) in &expired {
             for guest in guests {
                 deactivate_guest(
@@ -44,8 +47,20 @@ impl DeactivateExpired {
                     Some(&guest.token),
                 )
                 .await;
-                self.guests.mark_swept(&guest.id).await?;
+                if let Err(error) = self.guests.mark_swept(&guest.id).await {
+                    tracing::warn!(
+                        guest_id = %guest.id.0,
+                        %error,
+                        "could not mark guest swept; continuing with remaining guests"
+                    );
+                    if first_mark_error.is_none() {
+                        first_mark_error = Some(error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_mark_error {
+            return Err(error);
         }
         Ok(processed_links)
     }
@@ -59,8 +74,10 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
 
     use super::*;
-    use crate::app::ports::{GuestRepository, HomeserverError};
-    use crate::app::testing::{Call, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation};
+    use crate::app::ports::{GuestRepository, HomeserverError, RepoError};
+    use crate::app::testing::{
+        Call, FailingMarkSwept, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation,
+    };
     use crate::domain::guest::{Guest, GuestPassword};
     use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
     use crate::domain::link::Link;
@@ -411,6 +428,76 @@ mod tests {
             }]
         );
         assert!(fx.guests.is_swept(&pending.id).await);
+    }
+
+    #[tokio::test]
+    async fn should_attempt_all_guests_when_mark_swept_fails_midway() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let expired = link(
+            "!expired:example.com",
+            "link000000000000000001",
+            created_at(),
+            60,
+        );
+        let first_guest = guest(
+            &expired,
+            "sess000000000000000001",
+            "@guest_0000000000000001:example.com",
+            "stored-token-1",
+            "pw-1",
+            created_at(),
+        );
+        let second_guest = guest(
+            &expired,
+            "sess000000000000000002",
+            "@guest_0000000000000002:example.com",
+            "stored-token-2",
+            "pw-2",
+            created_at() + TimeDelta::seconds(1),
+        );
+        let guests = Arc::new(FailingMarkSwept::new(
+            first_guest.id,
+            RepoError::Storage("swept write failed".to_owned()),
+        ));
+        let links = Arc::new(InMemoryLinks::with_guests(guests.inner()));
+        links
+            .insert(&expired)
+            .await
+            .expect("link insert should succeed");
+        for stored in [&first_guest, &second_guest] {
+            guests
+                .insert(stored)
+                .await
+                .expect("guest insert should succeed");
+        }
+        let use_case = DeactivateExpired::new(homeserver.clone(), links.clone(), guests.clone());
+
+        // Act
+        let error = use_case
+            .execute(created_at() + TimeDelta::seconds(600))
+            .await
+            .expect_err("mark_swept failure should surface after the loop");
+
+        // Assert
+        assert_eq!(error, RepoError::Storage("swept write failed".to_owned()));
+        assert_eq!(
+            homeserver.calls().await,
+            vec![
+                Call::Deactivate {
+                    user: first_guest.user.clone(),
+                    token: first_guest.token.clone(),
+                    password: first_guest.password.clone(),
+                },
+                Call::Deactivate {
+                    user: second_guest.user.clone(),
+                    token: second_guest.token.clone(),
+                    password: second_guest.password.clone(),
+                },
+            ]
+        );
+        assert!(!guests.is_swept(&first_guest.id).await);
+        assert!(guests.is_swept(&second_guest.id).await);
     }
 
     #[tokio::test]

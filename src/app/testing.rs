@@ -705,6 +705,67 @@ impl GuestRepository for InMemoryGuests {
     }
 }
 
+/// [`GuestRepository`] wrapper that fails `mark_swept` for one guest.
+///
+/// Delegates every operation to an inner [`InMemoryGuests`]; `mark_swept`
+/// returns the configured error for `failing_guest` without marking it swept.
+pub struct FailingMarkSwept {
+    inner: InMemoryGuests,
+    failing_guest: GuestId,
+    error: RepoError,
+}
+
+impl FailingMarkSwept {
+    /// Wraps a fresh in-memory store whose `mark_swept` fails for `failing_guest`.
+    pub fn new(failing_guest: GuestId, error: RepoError) -> Self {
+        Self {
+            inner: InMemoryGuests::new(),
+            failing_guest,
+            error,
+        }
+    }
+
+    /// Returns the wrapped in-memory guest store.
+    pub fn inner(&self) -> &InMemoryGuests {
+        &self.inner
+    }
+
+    /// Returns whether `guest` was marked swept through the inner store.
+    pub async fn is_swept(&self, guest: &GuestId) -> bool {
+        self.inner.is_swept(guest).await
+    }
+}
+
+#[async_trait]
+impl GuestRepository for FailingMarkSwept {
+    async fn insert(&self, guest: &Guest) -> Result<(), RepoError> {
+        self.inner.insert(guest).await
+    }
+
+    async fn find_by_session_and_link(
+        &self,
+        session: &SessionId,
+        link: &LinkId,
+    ) -> Result<Option<Guest>, RepoError> {
+        self.inner.find_by_session_and_link(session, link).await
+    }
+
+    async fn count_by_link(&self, link: &LinkId) -> Result<u32, RepoError> {
+        self.inner.count_by_link(link).await
+    }
+
+    async fn list_by_link(&self, link: &LinkId) -> Result<Vec<Guest>, RepoError> {
+        self.inner.list_by_link(link).await
+    }
+
+    async fn mark_swept(&self, guest: &GuestId) -> Result<(), RepoError> {
+        if guest == &self.failing_guest {
+            return Err(self.error.clone());
+        }
+        self.inner.mark_swept(guest).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
