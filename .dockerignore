@@ -1,0 +1,13 @@
+.git
+.github
+.superpowers
+docs
+spike
+target
+frontend/node_modules
+frontend/dist
+tests
+AGENTS.md
+.env
+*.db
+*.db-*
