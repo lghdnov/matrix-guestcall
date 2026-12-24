@@ -26,6 +26,7 @@ export function App() {
     let client: MatrixClient | null = null;
     let handleSync: ((syncState: SyncState) => void) | null = null;
     let synced = false;
+    let failed = false;
 
     const clearSyncTimeout = (): void => {
       if (syncTimeout !== null) {
@@ -62,13 +63,6 @@ export function App() {
 
       appStore.setState({ phase: 'in-call', join, sync: 'pending' });
 
-      syncTimeout = window.setTimeout(() => {
-        syncTimeout = null;
-        if (!cancelled && !synced) {
-          appStore.setState({ phase: 'join-error', code: 'sync-timeout' });
-        }
-      }, SYNC_TIMEOUT_MS);
-
       const matrixClient = createClient({
         baseUrl: join.homeserver,
         accessToken: join.access_token,
@@ -80,6 +74,7 @@ export function App() {
       const markSyncedWhenRoomAvailable = (syncState: SyncState) => {
         if (syncState === SyncState.Error) {
           if (!synced && !cancelled) {
+            failed = true;
             clearSyncTimeout();
             appStore.setState({ phase: 'join-error', code: 'client-start' });
           }
@@ -118,6 +113,16 @@ export function App() {
         synced = true;
         clearSyncTimeout();
         appStore.setState({ phase: 'in-call', join, sync: 'synced' });
+      }
+      // Arm the sync deadline only once crypto bootstrap has finished so wasm
+      // initialization does not consume the guest's sync window.
+      if (!cancelled && !synced && !failed) {
+        syncTimeout = window.setTimeout(() => {
+          syncTimeout = null;
+          if (!cancelled && !synced && !failed) {
+            appStore.setState({ phase: 'join-error', code: 'sync-timeout' });
+          }
+        }, SYNC_TIMEOUT_MS);
       }
     }
 
