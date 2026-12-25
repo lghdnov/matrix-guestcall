@@ -29,6 +29,7 @@ use crate::domain::ids::{AccessToken, GuestLocalpart, MatrixUserId, RoomId};
 const CLIENT_API_PREFIX: &str = "/_matrix/client/v3";
 const APPLICATION_SERVICE_LOGIN_TYPE: &str = "m.login.application_service";
 const CALL_MEMBER_STATE_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+const STABLE_CALL_MEMBER_STATE_EVENT_TYPE: &str = "m.call.member";
 const POWER_LEVELS_STATE_EVENT_TYPE: &str = "m.room.power_levels";
 const DEFAULT_USERS_DEFAULT_POWER_LEVEL: i64 = 0;
 const DEFAULT_INVITE_POWER_LEVEL: i64 = 50;
@@ -169,19 +170,11 @@ impl HomeserverPort for TuwunelHomeserver {
     }
 
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
-        let path = Self::room_state_path(room, CALL_MEMBER_STATE_EVENT_TYPE);
-        let body = match self.request_as_bot(Method::GET, &path, &[], None).await {
-            Ok(body) => body,
-            Err(HomeserverError::Api { status: 404, .. }) => {
-                return Ok(RoomCallState {
-                    memberships: Vec::new(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let content = parse_json(&body, "call member state")?;
+        let path = Self::room_path(room, "state");
+        let body = self.request_as_bot(Method::GET, &path, &[], None).await?;
+        let state = parse_json(&body, "room state")?;
         Ok(RoomCallState {
-            memberships: parse_memberships(&content, Utc::now()),
+            memberships: parse_room_state_memberships(&state, Utc::now()),
         })
     }
 
@@ -351,25 +344,46 @@ fn effective_power_level(content: &Value, user: &MatrixUserId) -> i64 {
         .unwrap_or(DEFAULT_USERS_DEFAULT_POWER_LEVEL)
 }
 
-fn parse_memberships(content: &Value, now: DateTime<Utc>) -> Vec<Membership> {
-    let Some(entries) = content.as_object() else {
+fn parse_room_state_memberships(state: &Value, now: DateTime<Utc>) -> Vec<Membership> {
+    let Some(events) = state.as_array() else {
         return Vec::new();
     };
     let mut memberships = Vec::new();
-    for member in entries.values() {
-        match member {
-            Value::Array(items) => {
-                for item in items {
-                    push_if_current(parse_membership(item), now, &mut memberships);
-                }
-            }
-            Value::Object(_) => {
-                push_if_current(parse_membership(member), now, &mut memberships);
-            }
-            _ => {}
+    for event in events {
+        let Some(event) = event.as_object() else {
+            continue;
+        };
+        let event_type = event.get("type").and_then(Value::as_str);
+        if !matches!(
+            event_type,
+            Some(CALL_MEMBER_STATE_EVENT_TYPE | STABLE_CALL_MEMBER_STATE_EVENT_TYPE)
+        ) {
+            continue;
         }
+        let Some(content) = event.get("content") else {
+            continue;
+        };
+        collect_memberships(content, now, &mut memberships);
     }
     memberships
+}
+
+fn collect_memberships(content: &Value, now: DateTime<Utc>, out: &mut Vec<Membership>) {
+    let Some(entries) = content.as_object() else {
+        return;
+    };
+    if entries.contains_key("expires") {
+        push_if_current(parse_membership(content), now, out);
+        return;
+    }
+    for entry in entries.values() {
+        let Value::Array(items) = entry else {
+            continue;
+        };
+        for item in items {
+            push_if_current(parse_membership(item), now, out);
+        }
+    }
 }
 
 fn parse_membership(value: &Value) -> Option<Membership> {
@@ -414,8 +428,9 @@ mod tests {
     const ROOM: &str = "!room:example.com";
     const GUEST_USER: &str = "@guest_0123456789abcdef:example.com";
     const GUEST_LOCALPART: &str = "guest_0123456789abcdef";
-    const CALL_MEMBER_STATE_PATH: &str =
-        "/_matrix/client/v3/rooms/!room:example.com/state/org.matrix.msc3401.call.member";
+    const CALL_MEMBER_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+    const STABLE_CALL_MEMBER_EVENT_TYPE: &str = "m.call.member";
+    const ROOM_STATE_PATH: &str = "/_matrix/client/v3/rooms/!room:example.com/state";
 
     fn homeserver(server: &MockServer) -> TuwunelHomeserver {
         TuwunelHomeserver::new(
@@ -525,33 +540,229 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_read_per_device_call_member_state() {
+        let server = MockServer::start().await;
+        let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "call_id": "",
+                        "device_id": "ClCAnAyq7B",
+                        "expires": future_ms,
+                        "foci_preferred": [],
+                        "focus_active": {"type": "application"},
+                        "m.call.intent": "audio",
+                        "membershipID": "@mitya:aaal.ooo:ClCAnAyq7B",
+                        "scope": "m.room",
+                    },
+                },
+                {
+                    "type": "m.room.member",
+                    "state_key": "@mitya:aaal.ooo",
+                    "content": {"membership": "join"},
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("call state should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert_eq!(
+            state.memberships[0].expires,
+            DateTime::from_timestamp_millis(future_ms)
+        );
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_report_inactive_when_all_memberships_expired() {
+        let server = MockServer::start().await;
+        let past_ms = (Utc::now() - Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "device_id": "ClCAnAyq7B",
+                        "expires": past_ms,
+                        "scope": "m.room",
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("call state should parse");
+
+        assert_eq!(state.memberships.len(), 0);
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_ignore_left_marker_state() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {},
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("left marker should parse");
+
+        assert!(state.memberships.is_empty());
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_read_legacy_user_keyed_state() {
+        let server = MockServer::start().await;
+        let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@user:dom",
+                    "content": {
+                        "@user:dom": [
+                            {
+                                "application": "m.call",
+                                "device_id": "DEVICE",
+                                "expires": future_ms,
+                            },
+                        ],
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("legacy call state should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_merge_stable_and_unstable_event_types() {
+        let server = MockServer::start().await;
+        let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": STABLE_CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@a:example.com_DEV1_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "device_id": "DEV1",
+                        "expires": future_ms,
+                    },
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@b:example.com_DEV2_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "device_id": "DEV2",
+                        "expires": future_ms,
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("mixed event types should parse");
+
+        assert_eq!(state.memberships.len(), 2);
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn should_read_call_member_state() {
         let server = MockServer::start().await;
         let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
         let past_ms = (Utc::now() - Duration::hours(1)).timestamp_millis();
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
+            .and(path(ROOM_STATE_PATH))
             .and(bearer_token(AS_TOKEN))
             .and(query_param_is_missing("user_id"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "@host:example.com": [
-                    {
-                        "application": "m.call",
-                        "call_id": "call-1",
-                        "device_id": "HOSTDEVICE",
-                        "expires": future_ms,
-                        "membership": "join",
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@host:example.com",
+                    "content": {
+                        "@host:example.com": [
+                            {
+                                "application": "m.call",
+                                "call_id": "call-1",
+                                "device_id": "HOSTDEVICE",
+                                "expires": future_ms,
+                                "membership": "join",
+                            },
+                            {
+                                "application": "m.call",
+                                "call_id": "call-1",
+                                "device_id": "OLDDEVICE",
+                                "expires": past_ms,
+                                "membership": "leave",
+                            },
+                        ],
                     },
-                    {
-                        "application": "m.call",
-                        "call_id": "call-1",
-                        "device_id": "OLDDEVICE",
-                        "expires": past_ms,
-                        "membership": "leave",
-                    },
-                ],
-            })))
+                },
+            ])))
             .expect(1)
             .mount(&server)
             .await;
@@ -577,30 +788,71 @@ mod tests {
         let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "@host:example.com": {
-                    "application": "m.call",
-                    "call_id": "call-1",
-                    "device_id": "HOSTDEVICE",
-                    "expires": future_ms,
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@host:example.com_HOSTDEVICE_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "device_id": "HOSTDEVICE",
+                        "expires": future_ms,
+                    },
                 },
-                "@guest_other:example.com": [
-                    {"application": "m.call", "device_id": "GUESTDEVICE"},
-                ],
-                "@junk_string:example.com": "not-a-membership",
-                "@junk_array:example.com": [
-                    null,
-                    42,
-                    {"expires": "tomorrow"},
-                    {"expires": future_ms},
-                    [],
-                ],
-                "@junk_object:example.com": {"expires": {"bad": true}},
-                "@junk_expired:example.com": [
-                    {"expires": 1},
-                ],
-            })))
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@guest_other:example.com",
+                    "content": {
+                        "@guest_other:example.com": [
+                            {"application": "m.call", "device_id": "GUESTDEVICE"},
+                        ],
+                    },
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@junk_string:example.com",
+                    "content": "not-a-membership",
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@junk_array:example.com",
+                    "content": {
+                        "@junk_array:example.com": [
+                            null,
+                            42,
+                            {"expires": "tomorrow"},
+                            {"expires": future_ms},
+                            [],
+                        ],
+                    },
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@junk_object:example.com_DEV_m.call",
+                    "content": {"expires": {"bad": true}},
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@junk_expired:example.com",
+                    "content": {
+                        "@junk_expired:example.com": [
+                            {"expires": 1},
+                        ],
+                    },
+                },
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "",
+                    "content": {},
+                },
+                {
+                    "type": "m.room.member",
+                    "state_key": "@ignored:example.com",
+                    "content": {"expires": future_ms},
+                },
+                "not-an-event",
+                null,
+            ])))
             .expect(1)
             .mount(&server)
             .await;
@@ -628,8 +880,8 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .expect(1)
             .mount(&server)
             .await;
@@ -646,15 +898,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_treat_missing_call_member_state_as_inactive() {
+    async fn should_treat_empty_membership_events_as_inactive() {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
-                "errcode": "M_NOT_FOUND",
-                "error": "State event not found",
-            })))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {},
+                },
+                {
+                    "type": STABLE_CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_OtherDev_m.call",
+                    "content": {},
+                },
+            ])))
             .expect(1)
             .mount(&server)
             .await;
@@ -663,7 +923,7 @@ mod tests {
         let state = hs
             .call_state(&room())
             .await
-            .expect("missing call member state should mean no active call");
+            .expect("empty memberships should mean no active call");
 
         assert!(state.memberships.is_empty());
         assert!(!state.is_active(Utc::now()));
@@ -671,11 +931,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_error_on_non_404_call_state() {
+    async fn should_error_on_non_2xx_call_state() {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
+            .and(path(ROOM_STATE_PATH))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
                 "errcode": "M_FORBIDDEN",
                 "error": "not allowed",
@@ -688,7 +948,7 @@ mod tests {
         let error = hs
             .call_state(&room())
             .await
-            .expect_err("non-404 errors must still fail");
+            .expect_err("non-2xx errors must still fail");
 
         match error {
             HomeserverError::Api { status, body } => {
@@ -705,8 +965,10 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path(CALL_MEMBER_STATE_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([null, 42, "junk", {"type": 123}])),
+            )
             .expect(1)
             .mount(&server)
             .await;
