@@ -30,6 +30,8 @@ const CLIENT_API_PREFIX: &str = "/_matrix/client/v3";
 const APPLICATION_SERVICE_LOGIN_TYPE: &str = "m.login.application_service";
 const CALL_MEMBER_STATE_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 const STABLE_CALL_MEMBER_STATE_EVENT_TYPE: &str = "m.call.member";
+/// Values at or above this are absolute epoch ms; smaller values are durations relative to `created_ts`.
+const ABSOLUTE_EPOCH_MS_THRESHOLD: i64 = 1_000_000_000_000;
 const POWER_LEVELS_STATE_EVENT_TYPE: &str = "m.room.power_levels";
 const DEFAULT_USERS_DEFAULT_POWER_LEVEL: i64 = 0;
 const DEFAULT_INVITE_POWER_LEVEL: i64 = 50;
@@ -391,10 +393,17 @@ fn parse_membership(value: &Value) -> Option<Membership> {
     match object.get("expires") {
         None | Some(Value::Null) => Some(Membership { expires: None }),
         Some(Value::Number(number)) => {
-            let expires = DateTime::from_timestamp_millis(number.as_i64()?)?;
-            Some(Membership {
-                expires: Some(expires),
-            })
+            let expires_ms = number.as_i64()?;
+            let expires = if expires_ms >= ABSOLUTE_EPOCH_MS_THRESHOLD {
+                Some(DateTime::from_timestamp_millis(expires_ms)?)
+            } else {
+                object
+                    .get("created_ts")
+                    .and_then(Value::as_i64)
+                    .and_then(|created_ts| created_ts.checked_add(expires_ms))
+                    .and_then(DateTime::from_timestamp_millis)
+            };
+            Some(Membership { expires })
         }
         Some(_) => None,
     }
@@ -689,6 +698,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_read_ec_duration_expires() {
+        let server = MockServer::start().await;
+        let now_ms = Utc::now().timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "call_id": "",
+                        "created_ts": now_ms,
+                        "device_id": "ClCAnAyq7B",
+                        "expires": 15_001_000,
+                        "m.call.intent": "audio",
+                        "scope": "m.room",
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("duration expires should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_treat_stale_duration_membership_as_expired() {
+        let server = MockServer::start().await;
+        let stale_ms = (Utc::now() - Duration::hours(5)).timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "created_ts": stale_ms,
+                        "device_id": "ClCAnAyq7B",
+                        "expires": 14_400_000,
+                        "scope": "m.room",
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("stale duration should parse");
+
+        assert!(state.memberships.is_empty());
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_treat_duration_without_created_ts_as_active() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "_@mitya:aaal.ooo_ClCAnAyq7B_m.call",
+                    "content": {
+                        "application": "m.call",
+                        "device_id": "ClCAnAyq7B",
+                        "expires": 14_400_000,
+                        "scope": "m.room",
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("duration without created_ts should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert_eq!(state.memberships[0].expires, None);
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_read_legacy_duration_expires() {
+        let server = MockServer::start().await;
+        let now_ms = Utc::now().timestamp_millis();
+
+        Mock::given(method("GET"))
+            .and(path(ROOM_STATE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "type": CALL_MEMBER_EVENT_TYPE,
+                    "state_key": "@user:dom",
+                    "content": {
+                        "@user:dom": [
+                            {
+                                "application": "m.call",
+                                "created_ts": now_ms,
+                                "device_id": "DEVICE",
+                                "expires": 14_400_000,
+                            },
+                        ],
+                    },
+                },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("legacy duration state should parse");
+
+        assert_eq!(state.memberships.len(), 1);
+        assert!(state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn should_merge_stable_and_unstable_event_types() {
         let server = MockServer::start().await;
         let future_ms = (Utc::now() + Duration::hours(1)).timestamp_millis();
@@ -836,7 +989,9 @@ mod tests {
                     "state_key": "@junk_expired:example.com",
                     "content": {
                         "@junk_expired:example.com": [
-                            {"expires": 1},
+                            {
+                                "expires": (Utc::now() - Duration::hours(1)).timestamp_millis(),
+                            },
                         ],
                     },
                 },
