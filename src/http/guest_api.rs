@@ -73,9 +73,15 @@ pub fn guest_api_router(state: AppState) -> Router {
 /// Builds the full application router: appservice API, guest API and the
 /// static SPA with tracing spans per request.
 pub fn app_router(state: AppState) -> Router {
-    let routes = as_api_router(state.clone()).merge(guest_api_router(state.clone()));
+    let routes = as_api_router(state.clone())
+        .merge(guest_api_router(state.clone()))
+        .route("/healthz", get(healthz));
     let router = attach_static(routes, &state.cfg.static_dir);
     router.layer(middleware::from_fn(request_span))
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({"status": "ok"}))
 }
 
 async fn request_span(request: AxumRequest, next: Next) -> Response {
@@ -296,6 +302,7 @@ mod tests {
 
     struct Fixture {
         router: Router,
+        app: Router,
         homeserver: Arc<FakeHomeserver>,
         links: Arc<InMemoryLinks>,
         guests: Arc<InMemoryGuests>,
@@ -342,7 +349,7 @@ mod tests {
                 HOMESERVER_URL.to_owned(),
             ));
             let (pool, dir) = temp_db().await;
-            let router = guest_api_router(AppState {
+            let state = AppState {
                 cfg: Arc::new(make_config(join_rate_limit)),
                 create_link,
                 revoke_link,
@@ -352,9 +359,12 @@ mod tests {
                     .expect("valid bot user should parse"),
                 join_guest,
                 tokens,
-            });
+            };
+            let router = guest_api_router(state.clone());
+            let app = app_router(state);
             Self {
                 router,
+                app,
                 homeserver,
                 links,
                 guests,
@@ -422,6 +432,39 @@ mod tests {
             .expect("set-cookie header should be present")
             .to_str()
             .expect("cookie header should be ascii")
+    }
+
+    #[tokio::test]
+    async fn should_serve_healthz_unauthenticated() {
+        // Arrange
+        let fx = Fixture::with_rate_limit(2).await;
+
+        // Act & Assert
+        for _ in 0..5 {
+            let response = fx
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .expect("request should build"),
+                )
+                .await
+                .expect("router should respond");
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body should collect")
+                .to_bytes();
+            assert_eq!(
+                String::from_utf8(bytes.to_vec()).expect("body should be utf8"),
+                r#"{"status":"ok"}"#
+            );
+        }
     }
 
     #[tokio::test]
