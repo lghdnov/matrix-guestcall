@@ -36,6 +36,13 @@ pub const FAKE_SERVER_NAME: &str = "example.com";
 /// Default power level returned by [`FakeHomeserver::user_power_level`].
 pub const DEFAULT_USER_POWER_LEVEL: i64 = 100;
 
+/// Default power level returned by [`FakeHomeserver::bot_power_level`].
+pub const DEFAULT_BOT_POWER_LEVEL: i64 = 100;
+
+/// Default call-member power level returned by
+/// [`FakeHomeserver::required_call_member_power_level`].
+pub const DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL: i64 = 50;
+
 /// Deterministic clock whose time changes only through [`FakeClock::advance`].
 ///
 /// Uses a `std::sync::Mutex` rather than a Tokio mutex because [`Clock::now`]
@@ -131,6 +138,10 @@ pub enum Operation {
     UserPowerLevel,
     /// [`HomeserverPort::bot_can_invite`].
     BotCanInvite,
+    /// [`HomeserverPort::bot_power_level`].
+    BotPowerLevel,
+    /// [`HomeserverPort::required_call_member_power_level`].
+    RequiredCallMemberPowerLevel,
     /// [`HomeserverPort::call_state`].
     CallState,
     /// [`HomeserverPort::register_user`].
@@ -163,6 +174,16 @@ pub enum Call {
     },
     /// `bot_can_invite(room)`.
     BotCanInvite {
+        /// Room queried.
+        room: RoomId,
+    },
+    /// `bot_power_level(room)`.
+    BotPowerLevel {
+        /// Room queried.
+        room: RoomId,
+    },
+    /// `required_call_member_power_level(room)`.
+    RequiredCallMemberPowerLevel {
         /// Room queried.
         room: RoomId,
     },
@@ -233,6 +254,8 @@ pub enum Call {
 struct FakeHomeserverState {
     user_power_levels: HashMap<(RoomId, MatrixUserId), i64>,
     bot_can_invite: HashMap<RoomId, bool>,
+    bot_power_levels: HashMap<RoomId, i64>,
+    required_call_member_power_levels: HashMap<RoomId, i64>,
     call_states: HashMap<RoomId, RoomCallState>,
     scripted_login_tokens: HashMap<MatrixUserId, AccessToken>,
     scripted_whoami: HashMap<AccessToken, Result<MatrixUserId, HomeserverError>>,
@@ -246,6 +269,9 @@ struct FakeHomeserverState {
 /// Defaults keep happy-path use cases working without configuration:
 /// - `user_power_level` returns [`DEFAULT_USER_POWER_LEVEL`] (100);
 /// - `bot_can_invite` returns `true`;
+/// - `bot_power_level` returns [`DEFAULT_BOT_POWER_LEVEL`] (100);
+/// - `required_call_member_power_level` returns
+///   [`DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL`] (50);
 /// - `call_state` returns a single non-expiring membership (active call);
 /// - `register_user` returns `@<localpart>:example.com`;
 /// - `login` issues sequential tokens `fake-access-token-1`, `-2`, ... and
@@ -296,6 +322,24 @@ impl FakeHomeserver {
             .await
             .bot_can_invite
             .insert(room.clone(), allowed);
+    }
+
+    /// Sets the bot's own power level returned for `room`.
+    pub async fn set_bot_power_level(&self, room: &RoomId, level: i64) {
+        self.state
+            .lock()
+            .await
+            .bot_power_levels
+            .insert(room.clone(), level);
+    }
+
+    /// Sets the required call-member power level returned for `room`.
+    pub async fn set_required_call_member_power_level(&self, room: &RoomId, level: i64) {
+        self.state
+            .lock()
+            .await
+            .required_call_member_power_levels
+            .insert(room.clone(), level);
     }
 
     /// Sets the call state returned for `room`.
@@ -386,6 +430,33 @@ impl HomeserverPort for FakeHomeserver {
         let state = self.state.lock().await;
         fail_if_scripted(&state, Operation::BotCanInvite)?;
         Ok(state.bot_can_invite.get(room).copied().unwrap_or(true))
+    }
+
+    async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
+        self.record(Call::BotPowerLevel { room: room.clone() })
+            .await;
+        let state = self.state.lock().await;
+        fail_if_scripted(&state, Operation::BotPowerLevel)?;
+        Ok(state
+            .bot_power_levels
+            .get(room)
+            .copied()
+            .unwrap_or(DEFAULT_BOT_POWER_LEVEL))
+    }
+
+    async fn required_call_member_power_level(
+        &self,
+        room: &RoomId,
+    ) -> Result<i64, HomeserverError> {
+        self.record(Call::RequiredCallMemberPowerLevel { room: room.clone() })
+            .await;
+        let state = self.state.lock().await;
+        fail_if_scripted(&state, Operation::RequiredCallMemberPowerLevel)?;
+        Ok(state
+            .required_call_member_power_levels
+            .get(room)
+            .copied()
+            .unwrap_or(DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL))
     }
 
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
@@ -946,6 +1017,12 @@ mod tests {
 
         hs.set_bot_can_invite(&room_id, false).await;
         assert_eq!(hs.bot_can_invite(&room_id).await, Ok(false));
+
+        hs.set_bot_power_level(&room_id, 25).await;
+        assert_eq!(hs.bot_power_level(&room_id).await, Ok(25));
+
+        hs.set_required_call_member_power_level(&room_id, 0).await;
+        assert_eq!(hs.required_call_member_power_level(&room_id).await, Ok(0));
 
         hs.set_call_state(
             &room_id,

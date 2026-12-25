@@ -194,6 +194,17 @@ mod tests {
             self.inner.bot_can_invite(room).await
         }
 
+        async fn required_call_member_power_level(
+            &self,
+            room: &RoomId,
+        ) -> Result<i64, HomeserverError> {
+            self.inner.required_call_member_power_level(room).await
+        }
+
+        async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
+            self.inner.bot_power_level(room).await
+        }
+
         async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
             self.inner.call_state(room).await
         }

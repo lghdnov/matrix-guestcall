@@ -35,6 +35,7 @@ const ABSOLUTE_EPOCH_MS_THRESHOLD: i64 = 1_000_000_000_000;
 const POWER_LEVELS_STATE_EVENT_TYPE: &str = "m.room.power_levels";
 const DEFAULT_USERS_DEFAULT_POWER_LEVEL: i64 = 0;
 const DEFAULT_INVITE_POWER_LEVEL: i64 = 50;
+const DEFAULT_STATE_DEFAULT_POWER_LEVEL: i64 = 50;
 /// Timeout applied to every homeserver HTTP request.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -169,6 +170,19 @@ impl HomeserverPort for TuwunelHomeserver {
             .and_then(Value::as_i64)
             .unwrap_or(DEFAULT_INVITE_POWER_LEVEL);
         Ok(bot_level >= invite_level)
+    }
+
+    async fn required_call_member_power_level(
+        &self,
+        room: &RoomId,
+    ) -> Result<i64, HomeserverError> {
+        let content = self.power_levels_content(room).await?;
+        Ok(required_call_member_level(&content))
+    }
+
+    async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
+        let content = self.power_levels_content(room).await?;
+        Ok(effective_power_level(&content, &self.bot_user))
     }
 
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
@@ -344,6 +358,21 @@ fn effective_power_level(content: &Value, user: &MatrixUserId) -> i64 {
         .and_then(Value::as_i64)
         .or_else(|| content.get("users_default").and_then(Value::as_i64))
         .unwrap_or(DEFAULT_USERS_DEFAULT_POWER_LEVEL)
+}
+
+fn required_call_member_level(content: &Value) -> i64 {
+    let explicit = content.get("events").and_then(|events| {
+        [
+            CALL_MEMBER_STATE_EVENT_TYPE,
+            STABLE_CALL_MEMBER_STATE_EVENT_TYPE,
+        ]
+        .into_iter()
+        .filter_map(|event_type| events.get(event_type).and_then(Value::as_i64))
+        .min()
+    });
+    explicit
+        .or_else(|| content.get("state_default").and_then(Value::as_i64))
+        .unwrap_or(DEFAULT_STATE_DEFAULT_POWER_LEVEL)
 }
 
 fn parse_room_state_memberships(state: &Value, now: DateTime<Utc>) -> Vec<Membership> {
@@ -1181,6 +1210,105 @@ mod tests {
             hs.bot_can_invite(&allowed_room)
                 .await
                 .expect("power levels should parse")
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_compute_required_call_member_level_from_state_default() {
+        let server = MockServer::start().await;
+        let explicit_room =
+            RoomId::parse("!state-default:example.com").expect("room id should parse");
+        let implicit_room =
+            RoomId::parse("!implicit-default:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&explicit_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+                "state_default": 50,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&implicit_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.required_call_member_power_level(&explicit_room)
+                .await
+                .expect("power levels should parse"),
+            50
+        );
+        assert_eq!(
+            hs.required_call_member_power_level(&implicit_room)
+                .await
+                .expect("power levels should parse"),
+            50
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_prefer_event_override() {
+        let server = MockServer::start().await;
+        let room = RoomId::parse("!override:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "state_default": 50,
+                "events": {"m.call.member": 0},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.required_call_member_power_level(&room)
+                .await
+                .expect("power levels should parse"),
+            0
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_take_min_of_present_overrides() {
+        let server = MockServer::start().await;
+        let room = RoomId::parse("!min-override:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "state_default": 50,
+                "events": {
+                    "org.matrix.msc3401.call.member": 50,
+                    "m.call.member": 0,
+                },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.required_call_member_power_level(&room)
+                .await
+                .expect("power levels should parse"),
+            0
         );
         server.verify().await;
     }

@@ -156,6 +156,12 @@ pub trait HomeserverPort: Send + Sync {
     ) -> Result<i64, HomeserverError>;
     /// Checks whether the bot may invite users to the room.
     async fn bot_can_invite(&self, room: &RoomId) -> Result<bool, HomeserverError>;
+    /// Returns the minimum power level needed to publish call-member state in
+    /// the room.
+    async fn required_call_member_power_level(&self, room: &RoomId)
+    -> Result<i64, HomeserverError>;
+    /// Returns the bot's own power level in the room.
+    async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError>;
     /// Reads the room's current call membership state.
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError>;
     /// Registers a guest Matrix user with the given localpart and password.

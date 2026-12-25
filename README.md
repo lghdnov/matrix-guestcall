@@ -120,17 +120,22 @@ emit JSON logs, debug builds emit human-readable logs.
    room invites from non-guest users. Invites sent before this behavior was
    deployed stay pending: kick the invited bot from the room, then invite it
    again.
-2. Make sure the bot has enough power level. The bot checks its own rights
-   before creating a link, and refuses with a room reply if it cannot invite.
-   In rooms using the `public_chat` preset, `invite` and the call-member state
-   event level (`m.call.member` / `org.matrix.msc3401.call.member`) are `50`,
-   so room admins must grant the bot (and guests, or let the bot raise guest
-   power) sufficient power level.
+2. Make sure the bot has enough power level. The bot checks its rights before
+   creating a link and refuses with a room reply when it cannot invite, or when
+   it cannot raise guests to the room's required call-member power level. In
+   rooms where `state_default` is `50` (including default Element Call rooms
+   with no per-event overrides), room admins must promote the bot to power
+   level `50` or higher: the bot needs that level to edit
+   `m.room.power_levels` and grant guests the call-member level they need.
+   Rooms with per-event overrides for `m.call.member` /
+   `org.matrix.msc3401.call.member` may need less; `!guestcall create` fails
+   fast with a clear message when the bot cannot elevate guests.
 3. In the room, send one of the commands (case-sensitive, extra whitespace and
    arguments allowed):
    - `!guestcall create` — the bot replies with
      `Guest link: <GUESTCALL_PUBLIC_URL>/g/<token>`. The sender must meet
-     `GUESTCALL_CREATE_MIN_POWER_LEVEL`, and the bot must be able to invite.
+     `GUESTCALL_CREATE_MIN_POWER_LEVEL`, and the bot must be able to invite
+     and elevate guests to the room's required call-member power level.
    - `!guestcall revoke` — revokes the room's active link immediately and
      deactivates every guest created through it (full kill-switch). A guest
      link stays usable only while a call is active in the room: the joined
@@ -196,11 +201,15 @@ namespaces:
   users. Verify that deactivating a guest drops them from the room: the spike
   observed a `m.room.member` `leave` event after deactivation, but the causal
   link was log-only and should be confirmed by a live smoke test.
-- **Bot power level:** the bot must be able to invite guests, and guests must
-  be able to send call-member state. In `public_chat`-preset rooms both
-  `invite` and `m.call.member` are `50`; a bot at power level `0` fails to
-  invite, and a guest at power level `0` fails to publish call membership.
-  Room admins must grant appropriate power or use room presets that allow it.
+- **Bot power level:** the bot must be able to invite guests and to raise them
+  to the room's required call-member power level. In rooms where `state_default`
+  is `50` and there are no per-event overrides, the bot needs power level `≥ 50`
+  to update `m.room.power_levels`; `!guestcall create` fails fast with a room
+  reply asking an admin to promote it otherwise. Rooms with per-event
+  `m.call.member` / `org.matrix.msc3401.call.member` overrides may allow a lower
+  guest level, while a bot at power level `0` still cannot invite or elevate.
+  Guests are raised to the required call-member level after joining so they can
+  publish call membership state.
 - **Reverse proxy:** run the service behind Caddy (or another trusted proxy)
   on a private network, not directly exposed. The join rate limiter derives the
   client IP from the rightmost untrusted `X-Forwarded-For` entry.

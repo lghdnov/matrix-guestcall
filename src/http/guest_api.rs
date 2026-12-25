@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
         assert_eq!(invalid_body, json!({"error": "no session"}));
         let calls = fx.homeserver.calls().await;
-        assert_eq!(calls.len(), 8, "reuse must only add call_state + whoami");
+        assert_eq!(calls.len(), 9, "reuse must only add call_state + whoami");
         assert!(matches!(
             calls.last(),
             Some(Call::Whoami { token })
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(first_status, StatusCode::OK);
         assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second_body, json!({"error": "rate limit exceeded"}));
-        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 6);
+        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 7);
         assert_eq!(other_ip.0, StatusCode::OK);
     }
 

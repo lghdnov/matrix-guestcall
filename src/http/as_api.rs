@@ -258,7 +258,8 @@ async fn handle_create(state: &AppState, room: &RoomId, sender: &MatrixUserId) {
         }
         Err(
             error @ (CreateLinkError::SenderBelowMinPowerLevel { .. }
-            | CreateLinkError::BotCannotInvite),
+            | CreateLinkError::BotCannotInvite
+            | CreateLinkError::BotCannotElevateGuests),
         ) => {
             send_reply(state, room, &error.to_string()).await;
         }
@@ -634,6 +635,8 @@ mod tests {
                     user: user(ALICE),
                 },
                 Call::BotCanInvite { room: room() },
+                Call::BotPowerLevel { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::SendText {
                     room: room(),
                     body: "Guest link: https://guest.example.com/g/link000000000000000001"
@@ -878,6 +881,34 @@ mod tests {
         assert!(
             texts[0].1.contains("admin"),
             "reply should tell the room admin what to do: {}",
+            texts[0].1
+        );
+        assert!(
+            fx.links
+                .find_active_by_room(&room())
+                .await
+                .expect("lookup should succeed")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reply_friendly_when_bot_cannot_elevate_guests() {
+        // Arrange
+        let fx = Fixture::new().await;
+        fx.homeserver.set_bot_power_level(&room(), 0).await;
+
+        // Act
+        let (status, body) = send(&fx.router, put_txn("txn-no-elevate", &create_txn())).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({}));
+        let texts = sent_texts(&fx.homeserver.calls().await);
+        assert_eq!(texts.len(), 1);
+        assert!(
+            texts[0].1.contains("admin") && texts[0].1.contains("50"),
+            "reply should tell the room admin to promote the bot: {}",
             texts[0].1
         );
         assert!(

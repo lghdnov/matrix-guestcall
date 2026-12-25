@@ -20,12 +20,6 @@ use crate::domain::guest::{Guest, GuestPassword};
 use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
 use crate::domain::link::{Link, LinkUsable};
 
-/// Minimum power level granted to a guest user in the room.
-///
-/// Rooms that cannot accommodate a power-level-0 member are rejected when the
-/// link is created, so guests never need a higher level here.
-pub const GUEST_MIN_POWER_LEVEL: i64 = 0;
-
 /// Input of the join-guest use case.
 #[derive(Clone, PartialEq, Eq)]
 pub struct JoinGuestRequest {
@@ -195,9 +189,21 @@ impl JoinGuest {
                 .await;
             return Err(error.into());
         }
+        let required_pl = match self
+            .homeserver
+            .required_call_member_power_level(&link.room)
+            .await
+        {
+            Ok(required_pl) => required_pl,
+            Err(error) => {
+                self.deactivate_registered_guest(&user, &password, None)
+                    .await;
+                return Err(error.into());
+            }
+        };
         if let Err(error) = self
             .homeserver
-            .ensure_power_level(&link.room, &user, GUEST_MIN_POWER_LEVEL)
+            .ensure_power_level(&link.room, &user, required_pl)
             .await
         {
             self.deactivate_registered_guest(&user, &password, None)
@@ -413,10 +419,11 @@ mod tests {
                     room: room(),
                     user: minted_user(),
                 },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: 0,
+                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -442,6 +449,55 @@ mod tests {
                 .await
                 .expect("count should succeed"),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn should_raise_guest_to_required_call_member_power_level() {
+        // Arrange
+        let fx = fixture();
+        let link = link();
+        fx.links
+            .insert(&link)
+            .await
+            .expect("link insert should succeed");
+        fx.homeserver
+            .set_required_call_member_power_level(&room(), 50)
+            .await;
+
+        // Act
+        fx.use_case
+            .execute(request())
+            .await
+            .expect("join should succeed");
+
+        // Assert
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::CallState { room: room() },
+                Call::RegisterUser {
+                    localpart: minted_localpart(),
+                    password: minted_password(),
+                },
+                Call::Invite {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::Join {
+                    room: room(),
+                    user: minted_user(),
+                },
+                Call::RequiredCallMemberPowerLevel { room: room() },
+                Call::EnsurePowerLevel {
+                    room: room(),
+                    user: minted_user(),
+                    min_pl: 50,
+                },
+                Call::Login {
+                    user: minted_user(),
+                },
+            ]
         );
     }
 
@@ -485,6 +541,7 @@ mod tests {
                     Call::RegisterUser { .. },
                     Call::Invite { .. },
                     Call::Join { .. },
+                    Call::RequiredCallMemberPowerLevel { .. },
                     Call::EnsurePowerLevel { .. },
                     Call::Login { .. },
                     Call::CallState { room: r1 },
@@ -836,10 +893,11 @@ mod tests {
                     room: room(),
                     user: minted_user(),
                 },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: 0,
+                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -937,10 +995,11 @@ mod tests {
                     room: room(),
                     user: minted_user(),
                 },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: 0,
+                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -1031,10 +1090,11 @@ mod tests {
                     room: room(),
                     user: minted_user(),
                 },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::EnsurePowerLevel {
                     room: room(),
                     user: minted_user(),
-                    min_pl: 0,
+                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -1133,6 +1193,7 @@ mod tests {
                     Call::RegisterUser { .. },
                     Call::Invite { .. },
                     Call::Join { .. },
+                    Call::RequiredCallMemberPowerLevel { .. },
                     Call::EnsurePowerLevel { .. },
                     Call::Login { .. },
                     Call::Deactivate { user, token: t, .. },
