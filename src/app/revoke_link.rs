@@ -202,6 +202,17 @@ mod tests {
             self.inner.required_call_member_power_level(room).await
         }
 
+        async fn power_levels_modification_level(
+            &self,
+            room: &RoomId,
+        ) -> Result<i64, HomeserverError> {
+            self.inner.power_levels_modification_level(room).await
+        }
+
+        async fn allow_call_member_state(&self, room: &RoomId) -> Result<(), HomeserverError> {
+            self.inner.allow_call_member_state(room).await
+        }
+
         async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
             self.inner.bot_power_level(room).await
         }

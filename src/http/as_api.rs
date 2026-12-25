@@ -259,7 +259,7 @@ async fn handle_create(state: &AppState, room: &RoomId, sender: &MatrixUserId) {
         Err(
             error @ (CreateLinkError::SenderBelowMinPowerLevel { .. }
             | CreateLinkError::BotCannotInvite
-            | CreateLinkError::BotCannotElevateGuests),
+            | CreateLinkError::BotCannotConfigureRoom { .. }),
         ) => {
             send_reply(state, room, &error.to_string()).await;
         }
@@ -636,7 +636,8 @@ mod tests {
                 },
                 Call::BotCanInvite { room: room() },
                 Call::BotPowerLevel { room: room() },
-                Call::RequiredCallMemberPowerLevel { room: room() },
+                Call::PowerLevelsModificationLevel { room: room() },
+                Call::AllowCallMemberState { room: room() },
                 Call::SendText {
                     room: room(),
                     body: "Guest link: https://guest.example.com/g/link000000000000000001"
@@ -893,23 +894,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_reply_friendly_when_bot_cannot_elevate_guests() {
+    async fn should_reply_friendly_when_bot_cannot_configure_room() {
         // Arrange
         let fx = Fixture::new().await;
         fx.homeserver.set_bot_power_level(&room(), 0).await;
+        fx.homeserver
+            .set_power_levels_modification_level(&room(), 100)
+            .await;
 
         // Act
-        let (status, body) = send(&fx.router, put_txn("txn-no-elevate", &create_txn())).await;
+        let (status, body) = send(&fx.router, put_txn("txn-no-configure", &create_txn())).await;
 
         // Assert
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({}));
-        let texts = sent_texts(&fx.homeserver.calls().await);
+        let calls = fx.homeserver.calls().await;
+        let texts = sent_texts(&calls);
         assert_eq!(texts.len(), 1);
         assert!(
-            texts[0].1.contains("admin") && texts[0].1.contains("50"),
-            "reply should tell the room admin to promote the bot: {}",
+            texts[0].1.contains("admin") && texts[0].1.contains("100"),
+            "reply should tell the room admin the real required power level: {}",
             texts[0].1
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::AllowCallMemberState { .. })),
+            "failed pre-flight must not update power levels: {calls:?}"
         );
         assert!(
             fx.links

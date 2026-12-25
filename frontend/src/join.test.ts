@@ -97,6 +97,7 @@ describe('joinByToken', () => {
     { status: 404, body: 'not found', code: 'not-found' },
     { status: 409, body: 'guest limit reached', code: 'limit' },
     { status: 409, body: 'call not active', code: 'call-not-active' },
+    { status: 409, body: 'room not configured for guest calls', code: 'room-not-configured' },
     { status: 429, body: 'rate limit exceeded', code: 'rate-limited' },
     { status: 500, body: 'internal error', code: 'internal' },
   ];

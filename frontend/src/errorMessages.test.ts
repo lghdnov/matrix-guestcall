@@ -13,6 +13,10 @@ describe('appErrorMessage', () => {
     ['network', 'Connection failed'],
     ['client-start', 'Could not connect to the server'],
     ['sync-timeout', 'Something went wrong'],
+    [
+      'room-not-configured',
+      "This room isn't set up for guest calls yet — ask the host to run the create command again.",
+    ],
   ] satisfies ReadonlyArray<[AppErrorCode, string]>)(
     'should_map_%s_to_user_facing_message',
     (code, expected) => {

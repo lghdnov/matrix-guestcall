@@ -45,6 +45,10 @@ pub const DEFAULT_BOT_POWER_LEVEL: i64 = 100;
 /// [`FakeHomeserver::required_call_member_power_level`].
 pub const DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL: i64 = 50;
 
+/// Default power levels modification level returned by
+/// [`FakeHomeserver::power_levels_modification_level`].
+pub const DEFAULT_POWER_LEVELS_MODIFICATION_LEVEL: i64 = 50;
+
 /// Deterministic clock whose time changes only through [`FakeClock::advance`].
 ///
 /// Uses a `std::sync::Mutex` rather than a Tokio mutex because [`Clock::now`]
@@ -144,6 +148,10 @@ pub enum Operation {
     BotPowerLevel,
     /// [`HomeserverPort::required_call_member_power_level`].
     RequiredCallMemberPowerLevel,
+    /// [`HomeserverPort::power_levels_modification_level`].
+    PowerLevelsModificationLevel,
+    /// [`HomeserverPort::allow_call_member_state`].
+    AllowCallMemberState,
     /// [`HomeserverPort::call_state`].
     CallState,
     /// [`HomeserverPort::register_user`].
@@ -187,6 +195,16 @@ pub enum Call {
     /// `required_call_member_power_level(room)`.
     RequiredCallMemberPowerLevel {
         /// Room queried.
+        room: RoomId,
+    },
+    /// `power_levels_modification_level(room)`.
+    PowerLevelsModificationLevel {
+        /// Room queried.
+        room: RoomId,
+    },
+    /// `allow_call_member_state(room)`.
+    AllowCallMemberState {
+        /// Room updated.
         room: RoomId,
     },
     /// `call_state(room)`.
@@ -258,6 +276,7 @@ struct FakeHomeserverState {
     bot_can_invite: HashMap<RoomId, bool>,
     bot_power_levels: HashMap<RoomId, i64>,
     required_call_member_power_levels: HashMap<RoomId, i64>,
+    power_levels_modification_levels: HashMap<RoomId, i64>,
     call_states: HashMap<RoomId, RoomCallState>,
     scripted_logins: HashMap<MatrixUserId, GuestLogin>,
     scripted_whoami: HashMap<AccessToken, Result<Whoami, HomeserverError>>,
@@ -274,6 +293,9 @@ struct FakeHomeserverState {
 /// - `bot_power_level` returns [`DEFAULT_BOT_POWER_LEVEL`] (100);
 /// - `required_call_member_power_level` returns
 ///   [`DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL`] (50);
+/// - `power_levels_modification_level` returns
+///   [`DEFAULT_POWER_LEVELS_MODIFICATION_LEVEL`] (50);
+/// - `allow_call_member_state` records the call and succeeds;
 /// - `call_state` returns a single non-expiring membership (active call);
 /// - `register_user` returns `@<localpart>:example.com`;
 /// - `login` issues sequential tokens `fake-access-token-1`, `-2`, ... with
@@ -342,6 +364,15 @@ impl FakeHomeserver {
             .lock()
             .await
             .required_call_member_power_levels
+            .insert(room.clone(), level);
+    }
+
+    /// Sets the power levels modification level returned for `room`.
+    pub async fn set_power_levels_modification_level(&self, room: &RoomId, level: i64) {
+        self.state
+            .lock()
+            .await
+            .power_levels_modification_levels
             .insert(room.clone(), level);
     }
 
@@ -467,6 +498,25 @@ impl HomeserverPort for FakeHomeserver {
             .get(room)
             .copied()
             .unwrap_or(DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL))
+    }
+
+    async fn power_levels_modification_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
+        self.record(Call::PowerLevelsModificationLevel { room: room.clone() })
+            .await;
+        let state = self.state.lock().await;
+        fail_if_scripted(&state, Operation::PowerLevelsModificationLevel)?;
+        Ok(state
+            .power_levels_modification_levels
+            .get(room)
+            .copied()
+            .unwrap_or(DEFAULT_POWER_LEVELS_MODIFICATION_LEVEL))
+    }
+
+    async fn allow_call_member_state(&self, room: &RoomId) -> Result<(), HomeserverError> {
+        self.record(Call::AllowCallMemberState { room: room.clone() })
+            .await;
+        let state = self.state.lock().await;
+        fail_if_scripted(&state, Operation::AllowCallMemberState)
     }
 
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
@@ -1028,6 +1078,49 @@ mod tests {
                 && r6 == &room_id
                 && r7 == &room_id && body == "hello"
         ));
+    }
+
+    #[tokio::test]
+    async fn fake_homeserver_models_power_configuration() {
+        let hs = FakeHomeserver::new();
+        let room_id = room("!room:example.com");
+
+        assert_eq!(
+            hs.power_levels_modification_level(&room_id).await,
+            Ok(DEFAULT_POWER_LEVELS_MODIFICATION_LEVEL)
+        );
+        hs.set_power_levels_modification_level(&room_id, 80).await;
+        assert_eq!(hs.power_levels_modification_level(&room_id).await, Ok(80));
+
+        assert_eq!(hs.allow_call_member_state(&room_id).await, Ok(()));
+        let error = HomeserverError::Api {
+            status: 403,
+            body: "M_FORBIDDEN".to_owned(),
+        };
+        hs.set_failure(Operation::AllowCallMemberState, error.clone())
+            .await;
+        assert_eq!(hs.allow_call_member_state(&room_id).await, Err(error));
+        hs.clear_failure(Operation::AllowCallMemberState).await;
+        assert_eq!(hs.allow_call_member_state(&room_id).await, Ok(()));
+
+        assert_eq!(
+            hs.calls().await,
+            vec![
+                Call::PowerLevelsModificationLevel {
+                    room: room_id.clone(),
+                },
+                Call::PowerLevelsModificationLevel {
+                    room: room_id.clone(),
+                },
+                Call::AllowCallMemberState {
+                    room: room_id.clone(),
+                },
+                Call::AllowCallMemberState {
+                    room: room_id.clone(),
+                },
+                Call::AllowCallMemberState { room: room_id },
+            ]
+        );
     }
 
     #[tokio::test]

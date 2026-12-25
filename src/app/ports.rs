@@ -180,6 +180,12 @@ pub trait HomeserverPort: Send + Sync {
     /// the room.
     async fn required_call_member_power_level(&self, room: &RoomId)
     -> Result<i64, HomeserverError>;
+    /// Returns the power level needed to edit `m.room.power_levels` in the
+    /// room, falling back to `state_default` and then 50.
+    async fn power_levels_modification_level(&self, room: &RoomId) -> Result<i64, HomeserverError>;
+    /// Sets both call-member event overrides to 0 when either still requires
+    /// a positive power level, preserving every other power levels field.
+    async fn allow_call_member_state(&self, room: &RoomId) -> Result<(), HomeserverError>;
     /// Returns the bot's own power level in the room.
     async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError>;
     /// Reads the room's current call membership state.

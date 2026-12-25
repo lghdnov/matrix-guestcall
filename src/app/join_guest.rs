@@ -77,6 +77,9 @@ pub enum JoinError {
     /// The room has no active call to join.
     #[error("There is no active call in this room right now.")]
     CallNotActive,
+    /// The room's power levels do not allow guests to publish call state.
+    #[error("This room isn't set up for guest calls yet.")]
+    RoomNotConfigured,
     /// Persisting or loading guest state failed.
     #[error("Could not complete the guest join: {0}")]
     Repo(#[from] RepoError),
@@ -128,6 +131,14 @@ impl JoinGuest {
 
         if !self.homeserver.call_state(&link.room).await?.is_active(now) {
             return Err(JoinError::CallNotActive);
+        }
+        if self
+            .homeserver
+            .required_call_member_power_level(&link.room)
+            .await?
+            != 0
+        {
+            return Err(JoinError::RoomNotConfigured);
         }
 
         // Reuse and replacement keep the session's existing guest row, so the
@@ -205,27 +216,6 @@ impl JoinGuest {
             return Err(error.into());
         }
         if let Err(error) = self.homeserver.join(&link.room, &user).await {
-            self.deactivate_registered_guest(&user, &password, None)
-                .await;
-            return Err(error.into());
-        }
-        let required_pl = match self
-            .homeserver
-            .required_call_member_power_level(&link.room)
-            .await
-        {
-            Ok(required_pl) => required_pl,
-            Err(error) => {
-                self.deactivate_registered_guest(&user, &password, None)
-                    .await;
-                return Err(error.into());
-            }
-        };
-        if let Err(error) = self
-            .homeserver
-            .ensure_power_level(&link.room, &user, required_pl)
-            .await
-        {
             self.deactivate_registered_guest(&user, &password, None)
                 .await;
             return Err(error.into());
@@ -359,12 +349,15 @@ mod tests {
         use_case: JoinGuest,
     }
 
-    fn fixture() -> Fixture {
+    async fn fixture() -> Fixture {
         let homeserver = Arc::new(FakeHomeserver::new());
         let guests = Arc::new(InMemoryGuests::new());
         let links = Arc::new(InMemoryLinks::new());
         let clock = Arc::new(FakeClock::new(created_at()));
         let tokens = Arc::new(FakeTokenGenerator::new());
+        homeserver
+            .set_required_call_member_power_level(&room(), 0)
+            .await;
         let use_case = JoinGuest::new(
             homeserver.clone(),
             guests.clone(),
@@ -403,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn should_create_guest_when_link_valid_and_call_active() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -434,6 +427,7 @@ mod tests {
             fx.homeserver.calls().await,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::RegisterUser {
                     localpart: minted_localpart(),
                     password: minted_password(),
@@ -445,12 +439,6 @@ mod tests {
                 Call::Join {
                     room: room(),
                     user: minted_user(),
-                },
-                Call::RequiredCallMemberPowerLevel { room: room() },
-                Call::EnsurePowerLevel {
-                    room: room(),
-                    user: minted_user(),
-                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -481,17 +469,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_raise_guest_to_required_call_member_power_level() {
+    async fn should_not_elevate_guests_anymore() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
             .await
             .expect("link insert should succeed");
-        fx.homeserver
-            .set_required_call_member_power_level(&room(), 50)
-            .await;
 
         // Act
         fx.use_case
@@ -500,10 +485,12 @@ mod tests {
             .expect("join should succeed");
 
         // Assert
+        let calls = fx.homeserver.calls().await;
         assert_eq!(
-            fx.homeserver.calls().await,
+            calls,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::RegisterUser {
                     localpart: minted_localpart(),
                     password: minted_password(),
@@ -516,23 +503,69 @@ mod tests {
                     room: room(),
                     user: minted_user(),
                 },
-                Call::RequiredCallMemberPowerLevel { room: room() },
-                Call::EnsurePowerLevel {
-                    room: room(),
-                    user: minted_user(),
-                    min_pl: 50,
-                },
                 Call::Login {
                     user: minted_user(),
                 },
             ]
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, Call::EnsurePowerLevel { .. })),
+            "mint flow must not elevate guest power levels: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_not_mint_guest_when_room_not_configured() {
+        // Arrange
+        let fx = fixture().await;
+        let link = link();
+        fx.links
+            .insert(&link)
+            .await
+            .expect("link insert should succeed");
+        fx.homeserver
+            .set_required_call_member_power_level(&room(), 50)
+            .await;
+
+        // Act
+        let error = fx
+            .use_case
+            .execute(request())
+            .await
+            .expect_err("unconfigured room should reject guest");
+
+        // Assert
+        assert_eq!(error, JoinError::RoomNotConfigured);
+        let calls = fx.homeserver.calls().await;
+        assert_eq!(
+            calls,
+            vec![
+                Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
+            ]
+        );
+        assert!(
+            !calls.iter().any(|call| matches!(
+                call,
+                Call::RegisterUser { .. } | Call::Invite { .. } | Call::Join { .. }
+            )),
+            "unconfigured room must not mint or mutate membership: {calls:?}"
+        );
+        assert_eq!(
+            fx.guests
+                .count_by_link(&link.id)
+                .await
+                .expect("count should succeed"),
+            0
         );
     }
 
     #[tokio::test]
     async fn should_reuse_existing_guest_for_same_session_and_link() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -566,13 +599,13 @@ mod tests {
                 calls.as_slice(),
                 [
                     Call::CallState { room: r0 },
+                    Call::RequiredCallMemberPowerLevel { .. },
                     Call::RegisterUser { .. },
                     Call::Invite { .. },
                     Call::Join { .. },
-                    Call::RequiredCallMemberPowerLevel { .. },
-                    Call::EnsurePowerLevel { .. },
                     Call::Login { .. },
                     Call::CallState { room: r1 },
+                    Call::RequiredCallMemberPowerLevel { .. },
                     Call::Whoami { token: t },
                 ] if r0 == &room() && r1 == &room() && t == &token("fake-access-token-1")
             ),
@@ -583,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn should_return_link_not_found_for_expired_and_revoked_link() {
         // Arrange: expired link
-        let fx = fixture();
+        let fx = fixture().await;
         let expired = link();
         fx.links
             .insert(&expired)
@@ -610,7 +643,7 @@ mod tests {
         );
 
         // Arrange: revoked link
-        let fx = fixture();
+        let fx = fixture().await;
         let mut revoked = link();
         revoked.revoke();
         fx.links
@@ -640,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn should_return_guest_limit_when_max_reached() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let limited = Link::new(room(), link_token(), created_at(), TTL, 2);
         fx.links
             .insert(&limited)
@@ -676,7 +709,10 @@ mod tests {
         assert_eq!(error, JoinError::GuestLimitReached);
         assert_eq!(
             fx.homeserver.calls().await,
-            vec![Call::CallState { room: room() }]
+            vec![
+                Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
+            ]
         );
         assert_eq!(
             fx.guests
@@ -690,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn should_return_call_not_active_when_state_empty() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -730,7 +766,7 @@ mod tests {
     #[tokio::test]
     async fn should_deactivate_user_and_fail_when_invite_fails() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -757,6 +793,7 @@ mod tests {
             fx.homeserver.calls().await,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::RegisterUser {
                     localpart: minted_localpart(),
                     password: minted_password(),
@@ -794,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn should_reuse_guest_on_full_link_without_limit_error() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let full_link = Link::new(room(), link_token(), created_at(), TTL, 1);
         fx.links
             .insert(&full_link)
@@ -842,8 +879,11 @@ mod tests {
         assert!(
             matches!(
                 calls.as_slice(),
-                [Call::CallState { room: r }, Call::Whoami { token: t }]
-                    if r == &room() && t == &stored_token
+                [
+                    Call::CallState { room: r },
+                    Call::RequiredCallMemberPowerLevel { room: r2 },
+                    Call::Whoami { token: t },
+                ] if r == &room() && r2 == &room() && t == &stored_token
             ),
             "reuse on a full link must not mint or check the limit: {calls:?}"
         );
@@ -859,7 +899,7 @@ mod tests {
     #[tokio::test]
     async fn should_reuse_guest_with_stored_device_id_when_whoami_omits_it() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -906,7 +946,7 @@ mod tests {
     #[tokio::test]
     async fn should_fail_when_reused_guest_has_no_device_id_anywhere() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -951,7 +991,7 @@ mod tests {
     #[tokio::test]
     async fn should_mint_replacement_on_full_link_when_token_dead() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let full_link = Link::new(room(), link_token(), created_at(), TTL, 1);
         fx.links
             .insert(&full_link)
@@ -1000,6 +1040,7 @@ mod tests {
             fx.homeserver.calls().await,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::Whoami {
                     token: stale_token.clone(),
                 },
@@ -1022,12 +1063,6 @@ mod tests {
                 Call::Join {
                     room: room(),
                     user: minted_user(),
-                },
-                Call::RequiredCallMemberPowerLevel { room: room() },
-                Call::EnsurePowerLevel {
-                    room: room(),
-                    user: minted_user(),
-                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -1056,7 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn should_mint_replacement_guest_when_stored_token_is_dead() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -1105,6 +1140,7 @@ mod tests {
             fx.homeserver.calls().await,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::Whoami {
                     token: stale_token.clone(),
                 },
@@ -1127,12 +1163,6 @@ mod tests {
                 Call::Join {
                     room: room(),
                     user: minted_user(),
-                },
-                Call::RequiredCallMemberPowerLevel { room: room() },
-                Call::EnsurePowerLevel {
-                    room: room(),
-                    user: minted_user(),
-                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -1160,7 +1190,7 @@ mod tests {
     #[tokio::test]
     async fn should_mint_replacement_guest_when_stored_token_resolves_to_other_user() {
         // Arrange
-        let fx = fixture();
+        let fx = fixture().await;
         let link = link();
         fx.links
             .insert(&link)
@@ -1207,6 +1237,7 @@ mod tests {
             fx.homeserver.calls().await,
             vec![
                 Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
                 Call::Whoami {
                     token: stale_token.clone(),
                 },
@@ -1229,12 +1260,6 @@ mod tests {
                 Call::Join {
                     room: room(),
                     user: minted_user(),
-                },
-                Call::RequiredCallMemberPowerLevel { room: room() },
-                Call::EnsurePowerLevel {
-                    room: room(),
-                    user: minted_user(),
-                    min_pl: 50,
                 },
                 Call::Login {
                     user: minted_user(),
@@ -1312,6 +1337,9 @@ mod tests {
             .insert(&link)
             .await
             .expect("link insert should succeed");
+        homeserver
+            .set_required_call_member_power_level(&room(), 0)
+            .await;
 
         // Act
         let error = use_case
@@ -1330,11 +1358,10 @@ mod tests {
                 calls.as_slice(),
                 [
                     Call::CallState { .. },
+                    Call::RequiredCallMemberPowerLevel { .. },
                     Call::RegisterUser { .. },
                     Call::Invite { .. },
                     Call::Join { .. },
-                    Call::RequiredCallMemberPowerLevel { .. },
-                    Call::EnsurePowerLevel { .. },
                     Call::Login { .. },
                     Call::Deactivate { user, token: t, .. },
                 ] if user == &minted_user() && t == &token("fake-access-token-1")

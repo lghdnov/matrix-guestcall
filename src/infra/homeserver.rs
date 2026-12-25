@@ -180,6 +180,39 @@ impl HomeserverPort for TuwunelHomeserver {
         Ok(required_call_member_level(&content))
     }
 
+    async fn power_levels_modification_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
+        let content = self.power_levels_content(room).await?;
+        Ok(power_levels_modification_level(&content))
+    }
+
+    async fn allow_call_member_state(&self, room: &RoomId) -> Result<(), HomeserverError> {
+        let mut content = self.power_levels_content(room).await?;
+        let needs_override = [
+            CALL_MEMBER_STATE_EVENT_TYPE,
+            STABLE_CALL_MEMBER_STATE_EVENT_TYPE,
+        ]
+        .into_iter()
+        .any(|event_type| effective_state_event_level(&content, event_type) > 0);
+        if !needs_override {
+            return Ok(());
+        }
+
+        let root = content.as_object_mut().ok_or_else(|| {
+            HomeserverError::Transport("power levels content is not a JSON object".to_owned())
+        })?;
+        let events = root.entry("events").or_insert_with(|| json!({}));
+        let events = events.as_object_mut().ok_or_else(|| {
+            HomeserverError::Transport("power levels events field is not a JSON object".to_owned())
+        })?;
+        events.insert(CALL_MEMBER_STATE_EVENT_TYPE.to_owned(), json!(0));
+        events.insert(STABLE_CALL_MEMBER_STATE_EVENT_TYPE.to_owned(), json!(0));
+
+        let path = Self::room_state_path(room, POWER_LEVELS_STATE_EVENT_TYPE);
+        self.request_as_bot(Method::PUT, &path, &[], Some(&content))
+            .await?;
+        Ok(())
+    }
+
     async fn bot_power_level(&self, room: &RoomId) -> Result<i64, HomeserverError> {
         let content = self.power_levels_content(room).await?;
         Ok(effective_power_level(&content, &self.bot_user))
@@ -377,6 +410,24 @@ fn effective_power_level(content: &Value, user: &MatrixUserId) -> i64 {
         .and_then(Value::as_i64)
         .or_else(|| content.get("users_default").and_then(Value::as_i64))
         .unwrap_or(DEFAULT_USERS_DEFAULT_POWER_LEVEL)
+}
+
+fn power_levels_modification_level(content: &Value) -> i64 {
+    content
+        .get("events")
+        .and_then(|events| events.get(POWER_LEVELS_STATE_EVENT_TYPE))
+        .and_then(Value::as_i64)
+        .or_else(|| content.get("state_default").and_then(Value::as_i64))
+        .unwrap_or(DEFAULT_STATE_DEFAULT_POWER_LEVEL)
+}
+
+fn effective_state_event_level(content: &Value, event_type: &str) -> i64 {
+    content
+        .get("events")
+        .and_then(|events| events.get(event_type))
+        .and_then(Value::as_i64)
+        .or_else(|| content.get("state_default").and_then(Value::as_i64))
+        .unwrap_or(DEFAULT_STATE_DEFAULT_POWER_LEVEL)
 }
 
 fn required_call_member_level(content: &Value) -> i64 {
@@ -1331,6 +1382,219 @@ mod tests {
             0
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_compute_power_levels_modification_level_from_events_override() {
+        let server = MockServer::start().await;
+        let room = RoomId::parse("!mod-override:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "state_default": 50,
+                "events": {"m.room.power_levels": 75},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.power_levels_modification_level(&room)
+                .await
+                .expect("power levels should parse"),
+            75
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_fall_back_to_state_default_for_modification_level() {
+        let server = MockServer::start().await;
+        let explicit_room =
+            RoomId::parse("!mod-state-default:example.com").expect("room id should parse");
+        let implicit_room =
+            RoomId::parse("!mod-implicit:example.com").expect("room id should parse");
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&explicit_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "state_default": 40,
+                "events": {"m.call.member": 0},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&implicit_room)))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        assert_eq!(
+            hs.power_levels_modification_level(&explicit_room)
+                .await
+                .expect("power levels should parse"),
+            40
+        );
+        assert_eq!(
+            hs.power_levels_modification_level(&implicit_room)
+                .await
+                .expect("power levels should parse"),
+            50
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_set_call_member_overrides_when_required_above_zero() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+                "users_default": 0,
+                "state_default": 50,
+                "events": {
+                    "m.room.power_levels": 100,
+                    "org.matrix.msc3401.call.member": 50,
+                },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .and(body_json(json!({
+                "users": {"@host:example.com": 100},
+                "users_default": 0,
+                "state_default": 50,
+                "events": {
+                    "m.room.power_levels": 100,
+                    "org.matrix.msc3401.call.member": 0,
+                    "m.call.member": 0,
+                },
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"event_id": "$power-levels"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.allow_call_member_state(&room())
+            .await
+            .expect("enabling call member state should succeed");
+
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_skip_put_when_overrides_already_zero() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "users": {"@host:example.com": 100},
+                "state_default": 50,
+                "events": {
+                    "org.matrix.msc3401.call.member": 0,
+                    "m.call.member": 0,
+                },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.allow_call_member_state(&room())
+            .await
+            .expect("already-enabled room should be a no-op");
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("requests should be recorded");
+        assert_eq!(requests.len(), 1, "no state PUT should be sent");
+        assert_eq!(requests[0].method, Method::GET);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_never_raise_or_drop_other_fields() {
+        let server = MockServer::start().await;
+        let original = json!({
+            "users": {
+                "@host:example.com": 100,
+                "@guestcall:example.com": 75,
+            },
+            "users_default": 10,
+            "events_default": 5,
+            "state_default": 60,
+            "ban": 55,
+            "kick": 45,
+            "invite": 35,
+            "redact": 65,
+            "notifications": {"room": 70},
+            "events": {
+                "m.room.power_levels": 100,
+                "m.room.name": 50,
+                "org.matrix.msc3401.call.member": 60,
+                "m.call.member": 60,
+            },
+            "custom_top_level": {"nested": [1, 2, 3], "flag": true},
+        });
+        let mut expected = original.clone();
+        expected["events"]["org.matrix.msc3401.call.member"] = json!(0);
+        expected["events"]["m.call.member"] = json!(0);
+
+        Mock::given(method("GET"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(original))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(power_levels_path(&room())))
+            .and(bearer_token(AS_TOKEN))
+            .and(query_param_is_missing("user_id"))
+            .and(body_json(expected.clone()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"event_id": "$power-levels"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        hs.allow_call_member_state(&room())
+            .await
+            .expect("override should preserve unrelated fields");
+
+        server.verify().await;
+        let requests = server
+            .received_requests()
+            .await
+            .expect("requests should be recorded");
+        let put = requests.last().expect("PUT request should be recorded");
+        let body: Value = serde_json::from_slice(&put.body).expect("PUT body should be JSON");
+        assert_eq!(body, expected);
     }
 
     #[tokio::test]

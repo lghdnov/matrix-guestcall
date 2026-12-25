@@ -17,6 +17,7 @@ export type JoinError =
   | { readonly type: 'not-found'; readonly status: 404 }
   | { readonly type: 'limit'; readonly status: 409 }
   | { readonly type: 'call-not-active'; readonly status: 409 }
+  | { readonly type: 'room-not-configured'; readonly status: 409 }
   | { readonly type: 'rate-limited'; readonly status: 429 }
   | { readonly type: 'internal'; readonly status: number | null }
   | { readonly type: 'network'; readonly status: null };
@@ -97,6 +98,9 @@ async function mapErrorResponse(response: Response): Promise<JoinError> {
       }
       if (message === 'call not active') {
         return { type: 'call-not-active', status: 409 };
+      }
+      if (message === 'room not configured for guest calls') {
+        return { type: 'room-not-configured', status: 409 };
       }
       return { type: 'internal', status: 409 };
     case 429:

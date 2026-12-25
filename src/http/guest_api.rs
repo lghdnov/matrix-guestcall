@@ -199,6 +199,9 @@ fn join_error_response(error: JoinError) -> Response {
         JoinError::LinkNotFound => error_response(StatusCode::NOT_FOUND, "not found"),
         JoinError::GuestLimitReached => error_response(StatusCode::CONFLICT, "guest limit reached"),
         JoinError::CallNotActive => error_response(StatusCode::CONFLICT, "call not active"),
+        JoinError::RoomNotConfigured => {
+            error_response(StatusCode::CONFLICT, "room not configured for guest calls")
+        }
         error @ (JoinError::Repo(_) | JoinError::Homeserver(_)) => {
             tracing::warn!(%error, "guest join failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -307,6 +310,9 @@ mod tests {
 
         async fn with_rate_limit(join_rate_limit: u32) -> Self {
             let homeserver = Arc::new(FakeHomeserver::new());
+            homeserver
+                .set_required_call_member_power_level(&room(), 0)
+                .await;
             let links = Arc::new(InMemoryLinks::new());
             let guests = Arc::new(InMemoryGuests::new());
             let clock = Arc::new(FakeClock::new(created_at()));
@@ -536,6 +542,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_return_409_when_room_not_configured() {
+        // Arrange
+        let fx = Fixture::new().await;
+        fx.insert_link(LINK_TOKEN, 5).await;
+        fx.homeserver
+            .set_required_call_member_power_level(&room(), 50)
+            .await;
+
+        // Act
+        let (status, _, body) = send(&fx.router, join_request(LINK_TOKEN, CLIENT_IP)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"error": "room not configured for guest calls"})
+        );
+        assert_eq!(
+            fx.homeserver.calls().await,
+            vec![
+                Call::CallState { room: room() },
+                Call::RequiredCallMemberPowerLevel { room: room() },
+            ]
+        );
+        assert_eq!(
+            fx.guests
+                .count_by_link(
+                    &fx.links
+                        .find_by_token(&link_token(LINK_TOKEN))
+                        .await
+                        .expect("lookup should succeed")
+                        .expect("link should exist")
+                        .id
+                )
+                .await
+                .expect("count should succeed"),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn should_return_409_when_guest_limit_reached() {
         // Arrange
         let fx = Fixture::new().await;
@@ -596,7 +643,11 @@ mod tests {
         assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
         assert_eq!(invalid_body, json!({"error": "no session"}));
         let calls = fx.homeserver.calls().await;
-        assert_eq!(calls.len(), 9, "reuse must only add call_state + whoami");
+        assert_eq!(
+            calls.len(),
+            9,
+            "reuse must only add call_state, required level check and whoami"
+        );
         assert!(matches!(
             calls.last(),
             Some(Call::Whoami { token })
@@ -621,7 +672,7 @@ mod tests {
         assert_eq!(first_status, StatusCode::OK);
         assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second_body, json!({"error": "rate limit exceeded"}));
-        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 7);
+        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 6);
         assert_eq!(other_ip.0, StatusCode::OK);
     }
 
@@ -648,7 +699,7 @@ mod tests {
         assert_eq!(first_status, StatusCode::OK);
         assert_eq!(second_status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second_body, json!({"error": "rate limit exceeded"}));
-        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 2);
+        assert_eq!(fx.homeserver.calls().await.len(), calls_after_first + 3);
         assert_eq!(other_ip.0, StatusCode::OK);
     }
 

@@ -71,6 +71,9 @@ impl Fixture {
         let links = Arc::new(SqliteLinks::new(pool.clone()));
         let guests = Arc::new(SqliteGuests::new(pool.clone()));
         let homeserver = Arc::new(FakeHomeserver::new());
+        homeserver
+            .set_required_call_member_power_level(&room(), 0)
+            .await;
         let clock = Arc::new(FakeClock::new(created_at()));
         let tokens = Arc::new(FakeTokenGenerator::new());
 

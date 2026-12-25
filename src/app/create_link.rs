@@ -1,9 +1,9 @@
 //! Use case: create a guest invitation link in a room.
 //!
 //! The use case validates permissions in a fixed order (guest sender, sender
-//! power level, bot invite rights, bot ability to elevate guests) before
-//! minting a token and persisting the link. It never sends room messages; the
-//! caller formats the bot reply.
+//! power level, bot invite rights, bot ability to update power levels) before
+//! setting the room's call-member overrides, minting a token and persisting
+//! the link. It never sends room messages; the caller formats the bot reply.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +15,6 @@ use crate::app::ports::{
 };
 use crate::domain::ids::{MatrixUserId, RoomId};
 use crate::domain::link::Link;
-
-/// Minimum power level needed to edit `m.room.power_levels` in typical rooms.
-const POWER_LEVELS_EVENT_MIN_POWER: i64 = 50;
 
 /// Policy values governing newly created links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +59,14 @@ pub enum CreateLinkError {
         "I cannot invite guests to this room. Please ask a room admin to grant the bot invite permission."
     )]
     BotCannotInvite,
-    /// The bot cannot grant guests the room's required call-member power level.
+    /// The bot cannot edit the room's power levels to allow guest call state.
     #[error(
-        "I cannot raise guests to the required call-member power level in this room. Please ask a room admin to promote the bot to at least power level 50 so it can update the room's power levels."
+        "I cannot configure this room for guest calls. Please ask a room admin to promote the bot to at least power level {required} so it can update the room's power levels."
     )]
-    BotCannotElevateGuests,
+    BotCannotConfigureRoom {
+        /// Power level needed to edit the room's power levels.
+        required: i64,
+    },
     /// Persisting the link failed.
     #[error("Could not save the guest link: {0}")]
     Repo(#[from] RepoError),
@@ -127,13 +127,18 @@ impl CreateLink {
         }
 
         let bot_pl = self.homeserver.bot_power_level(&request.room).await?;
-        let required_call_member_pl = self
+        let required_pl = self
             .homeserver
-            .required_call_member_power_level(&request.room)
+            .power_levels_modification_level(&request.room)
             .await?;
-        if bot_pl < required_call_member_pl || bot_pl < POWER_LEVELS_EVENT_MIN_POWER {
-            return Err(CreateLinkError::BotCannotElevateGuests);
+        if bot_pl < required_pl {
+            return Err(CreateLinkError::BotCannotConfigureRoom {
+                required: required_pl,
+            });
         }
+        self.homeserver
+            .allow_call_member_state(&request.room)
+            .await?;
 
         let link = Link::new(
             request.room,
@@ -228,12 +233,14 @@ mod tests {
                 Call::UserPowerLevel { room: r1, user: u1 },
                 Call::BotCanInvite { room: r2 },
                 Call::BotPowerLevel { room: r3 },
-                Call::RequiredCallMemberPowerLevel { room: r4 },
+                Call::PowerLevelsModificationLevel { room: r4 },
+                Call::AllowCallMemberState { room: r5 },
             ] if r1 == &room
                 && u1 == &sender
                 && r2 == &room
                 && r3 == &room
                 && r4 == &room
+                && r5 == &room
         ));
     }
 
@@ -356,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_fail_when_bot_below_required_level() {
+    async fn should_return_existing_pre_flight_numbers_in_error() {
         // Arrange
         let homeserver = Arc::new(FakeHomeserver::new());
         let links = Arc::new(InMemoryLinks::new());
@@ -368,7 +375,7 @@ mod tests {
         homeserver.set_user_power_level(&room, &sender, 50).await;
         homeserver.set_bot_power_level(&room, 0).await;
         homeserver
-            .set_required_call_member_power_level(&room, 50)
+            .set_power_levels_modification_level(&room, 100)
             .await;
 
         // Act
@@ -378,14 +385,17 @@ mod tests {
                 sender,
             })
             .await
-            .expect_err("bot below the required level should fail");
+            .expect_err("bot below the modification level should fail");
 
         // Assert
-        assert!(matches!(error, CreateLinkError::BotCannotElevateGuests));
+        assert_eq!(
+            error,
+            CreateLinkError::BotCannotConfigureRoom { required: 100 }
+        );
         let message = error.to_string();
         assert!(
-            message.contains("admin") && message.contains("50"),
-            "error should tell the admin to promote the bot: {message}"
+            message.contains("admin") && message.contains("100"),
+            "error should tell the admin the real required power level: {message}"
         );
         assert!(
             links
@@ -395,26 +405,32 @@ mod tests {
                 .is_none()
         );
         let calls = homeserver.calls().await;
-        assert!(matches!(
-            calls.as_slice(),
-            [
-                Call::UserPowerLevel { .. },
-                Call::BotCanInvite { room: r2 },
-                Call::BotPowerLevel { room: r3 },
-                Call::RequiredCallMemberPowerLevel { room: r4 },
-            ] if r2 == &room && r3 == &room && r4 == &room
-        ));
+        assert_eq!(
+            calls,
+            vec![
+                Call::UserPowerLevel {
+                    room: room.clone(),
+                    user: user("@alice:example.com"),
+                },
+                Call::BotCanInvite { room: room.clone() },
+                Call::BotPowerLevel { room: room.clone() },
+                Call::PowerLevelsModificationLevel { room },
+            ]
+        );
         assert!(
             !calls.iter().any(|call| matches!(
                 call,
-                Call::Invite { .. } | Call::Join { .. } | Call::EnsurePowerLevel { .. }
+                Call::Invite { .. }
+                    | Call::Join { .. }
+                    | Call::EnsurePowerLevel { .. }
+                    | Call::AllowCallMemberState { .. }
             )),
-            "pre-flight failure must not touch room membership: {calls:?}"
+            "pre-flight failure must not touch the room: {calls:?}"
         );
     }
 
     #[tokio::test]
-    async fn should_create_link_when_bot_can_elevate() {
+    async fn should_apply_override_at_create() {
         // Arrange
         let homeserver = Arc::new(FakeHomeserver::new());
         let links = Arc::new(InMemoryLinks::new());
@@ -425,27 +441,76 @@ mod tests {
         let sender = user("@alice:example.com");
         homeserver.set_user_power_level(&room, &sender, 50).await;
         homeserver.set_bot_power_level(&room, 50).await;
-        homeserver
-            .set_required_call_member_power_level(&room, 50)
-            .await;
 
         // Act
         let outcome = use_case
             .execute(CreateLinkRequest {
                 room: room.clone(),
-                sender,
+                sender: sender.clone(),
             })
             .await
             .expect("bot at the required level should create a link");
 
         // Assert
         assert_eq!(outcome.link.room, room);
+        assert_eq!(
+            homeserver.calls().await,
+            vec![
+                Call::UserPowerLevel {
+                    room: room.clone(),
+                    user: sender,
+                },
+                Call::BotCanInvite { room: room.clone() },
+                Call::BotPowerLevel { room: room.clone() },
+                Call::PowerLevelsModificationLevel { room: room.clone() },
+                Call::AllowCallMemberState { room: room.clone() },
+            ]
+        );
         assert!(
             links
                 .find_active_by_room(&room)
                 .await
                 .expect("lookup should succeed")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_not_create_link_when_override_fails() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let links = Arc::new(InMemoryLinks::new());
+        let clock = Arc::new(FakeClock::new(created_at()));
+        let tokens = Arc::new(FakeTokenGenerator::new());
+        let use_case = CreateLink::new(homeserver.clone(), links.clone(), clock, tokens, POLICY);
+        let room = room();
+        let sender = user("@alice:example.com");
+        homeserver.set_user_power_level(&room, &sender, 50).await;
+        let failure = HomeserverError::Api {
+            status: 403,
+            body: "M_FORBIDDEN".to_owned(),
+        };
+        homeserver
+            .set_failure(Operation::AllowCallMemberState, failure.clone())
+            .await;
+
+        // Act
+        let error = use_case
+            .execute(CreateLinkRequest {
+                room: room.clone(),
+                sender,
+            })
+            .await
+            .expect_err("override failure should abort link creation");
+
+        // Assert
+        assert_eq!(error, CreateLinkError::Homeserver(failure));
+        assert!(
+            links
+                .find_active_by_room(&room)
+                .await
+                .expect("lookup should succeed")
+                .is_none()
         );
     }
 
