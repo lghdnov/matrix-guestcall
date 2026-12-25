@@ -2,8 +2,10 @@
 //!
 //! The use case validates permissions in a fixed order (guest sender, sender
 //! power level, bot invite rights, bot ability to update power levels) before
-//! setting the room's call-member overrides, minting a token and persisting
-//! the link. It never sends room messages; the caller formats the bot reply.
+//! setting the room's call-member overrides. If the room already has an active
+//! link, that link is returned as-is; otherwise a token is minted and the link
+//! is persisted. It never sends room messages; the caller formats the bot
+//! reply.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,7 +104,8 @@ impl CreateLink {
         }
     }
 
-    /// Creates and persists a guest link after permission checks.
+    /// Creates and persists a guest link after permission checks, or returns
+    /// the room's existing active link.
     pub async fn execute(
         &self,
         request: CreateLinkRequest,
@@ -140,6 +143,10 @@ impl CreateLink {
             .allow_call_member_state(&request.room)
             .await?;
 
+        if let Some(link) = self.links.find_active_by_room(&request.room).await? {
+            return Ok(CreateLinkOutcome { link });
+        }
+
         let link = Link::new(
             request.room,
             self.tokens.link_token(),
@@ -156,14 +163,18 @@ impl CreateLink {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use chrono::{DateTime, TimeDelta, Utc};
 
     use super::*;
-    use crate::app::ports::{HomeserverError, LinkRepository};
+    use crate::app::ports::{HomeserverError, LinkRepository, RepoError};
+    use crate::app::revoke_link::RevokeLink;
     use crate::app::testing::{
-        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryLinks, Operation,
+        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryGuests, InMemoryLinks,
+        Operation,
     };
     use crate::domain::ids::{LinkToken, MatrixUserId, RoomId};
     use crate::domain::link::LinkStatus;
@@ -184,6 +195,257 @@ mod tests {
 
     fn user(raw: &str) -> MatrixUserId {
         MatrixUserId::parse(raw).expect("valid user id should parse")
+    }
+
+    fn existing_link(token: &str) -> Link {
+        Link::new(
+            room(),
+            LinkToken::parse(token).expect("valid token should parse"),
+            created_at(),
+            POLICY.ttl,
+            POLICY.max_guests,
+        )
+    }
+
+    struct CountingLinks {
+        inner: Arc<InMemoryLinks>,
+        inserts: AtomicUsize,
+    }
+
+    impl CountingLinks {
+        fn new(inner: Arc<InMemoryLinks>) -> Self {
+            Self {
+                inner,
+                inserts: AtomicUsize::new(0),
+            }
+        }
+
+        fn insert_count(&self) -> usize {
+            self.inserts.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LinkRepository for CountingLinks {
+        async fn insert(&self, link: &Link) -> Result<(), RepoError> {
+            self.inserts.fetch_add(1, Ordering::SeqCst);
+            self.inner.insert(link).await
+        }
+
+        async fn find_by_token(&self, token: &LinkToken) -> Result<Option<Link>, RepoError> {
+            self.inner.find_by_token(token).await
+        }
+
+        async fn find_active_by_room(&self, room: &RoomId) -> Result<Option<Link>, RepoError> {
+            self.inner.find_active_by_room(room).await
+        }
+
+        async fn save(&self, link: &Link) -> Result<(), RepoError> {
+            self.inner.save(link).await
+        }
+
+        async fn expired_with_guests(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<Vec<(Link, Vec<crate::domain::guest::Guest>)>, RepoError> {
+            self.inner.expired_with_guests(now).await
+        }
+    }
+
+    #[tokio::test]
+    async fn should_resend_existing_active_link_without_creating_new() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let store = Arc::new(InMemoryLinks::new());
+        let links = Arc::new(CountingLinks::new(store.clone()));
+        let clock = Arc::new(FakeClock::new(created_at()));
+        let tokens = Arc::new(FakeTokenGenerator::new());
+        let use_case = CreateLink::new(
+            homeserver.clone(),
+            links.clone(),
+            clock,
+            tokens.clone(),
+            POLICY,
+        );
+        let room = room();
+        let sender = user("@alice:example.com");
+        homeserver.set_user_power_level(&room, &sender, 50).await;
+        homeserver.set_bot_power_level(&room, 50).await;
+        let existing = existing_link("existingToken000000001");
+        store
+            .insert(&existing)
+            .await
+            .expect("existing link should insert");
+
+        // Act
+        let outcome = use_case
+            .execute(CreateLinkRequest {
+                room: room.clone(),
+                sender: sender.clone(),
+            })
+            .await
+            .expect("resend should succeed");
+
+        // Assert
+        assert_eq!(outcome.link, existing);
+        assert_eq!(links.insert_count(), 0);
+        assert_eq!(
+            store
+                .find_active_by_room(&room)
+                .await
+                .expect("lookup should succeed"),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            homeserver.calls().await,
+            vec![
+                Call::UserPowerLevel {
+                    room: room.clone(),
+                    user: sender.clone(),
+                },
+                Call::BotCanInvite { room: room.clone() },
+                Call::BotPowerLevel { room: room.clone() },
+                Call::PowerLevelsModificationLevel { room: room.clone() },
+                Call::AllowCallMemberState { room: room.clone() },
+            ]
+        );
+
+        // No link token was consumed: the next room's link gets the first token.
+        let other_room = RoomId::parse("!other:example.com").expect("valid room id should parse");
+        let other = use_case
+            .execute(CreateLinkRequest {
+                room: other_room.clone(),
+                sender,
+            })
+            .await
+            .expect("create in another room should succeed");
+        assert_eq!(
+            other.link.token,
+            LinkToken::parse("link000000000000000001").expect("valid token should parse")
+        );
+        assert_eq!(
+            store
+                .find_by_token(&LinkToken::parse("existingToken000000001").expect("valid token"))
+                .await
+                .expect("lookup should succeed"),
+            Some(existing)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_still_require_sender_rights_when_resending() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let store = Arc::new(InMemoryLinks::new());
+        let links = Arc::new(CountingLinks::new(store.clone()));
+        let clock = Arc::new(FakeClock::new(created_at()));
+        let tokens = Arc::new(FakeTokenGenerator::new());
+        let use_case = CreateLink::new(homeserver.clone(), links.clone(), clock, tokens, POLICY);
+        let room = room();
+        let sender = user("@alice:example.com");
+        homeserver.set_user_power_level(&room, &sender, 0).await;
+        let existing = existing_link("existingToken000000001");
+        store
+            .insert(&existing)
+            .await
+            .expect("existing link should insert");
+
+        // Act
+        let error = use_case
+            .execute(CreateLinkRequest {
+                room: room.clone(),
+                sender,
+            })
+            .await
+            .expect_err("unprivileged sender must not fish for the existing link");
+
+        // Assert
+        assert_eq!(
+            error,
+            CreateLinkError::SenderBelowMinPowerLevel {
+                sender_pl: 0,
+                required: 50,
+            }
+        );
+        assert_eq!(links.insert_count(), 0);
+        assert_eq!(
+            store
+                .find_active_by_room(&room)
+                .await
+                .expect("lookup should succeed"),
+            Some(existing)
+        );
+        assert_eq!(
+            homeserver.calls().await,
+            vec![Call::UserPowerLevel {
+                room,
+                user: user("@alice:example.com"),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_create_new_link_after_revoke() {
+        // Arrange
+        let homeserver = Arc::new(FakeHomeserver::new());
+        let store = Arc::new(InMemoryLinks::new());
+        let links = Arc::new(CountingLinks::new(store.clone()));
+        let guests = Arc::new(InMemoryGuests::new());
+        let clock = Arc::new(FakeClock::new(created_at()));
+        let tokens = Arc::new(FakeTokenGenerator::new());
+        let create = CreateLink::new(
+            homeserver.clone(),
+            links.clone(),
+            clock,
+            tokens.clone(),
+            POLICY,
+        );
+        let revoke = RevokeLink::new(homeserver.clone(), links.clone(), guests);
+        let room = room();
+        let sender = user("@alice:example.com");
+        homeserver.set_user_power_level(&room, &sender, 50).await;
+        homeserver.set_bot_power_level(&room, 50).await;
+        let existing = existing_link("existingToken000000001");
+        store
+            .insert(&existing)
+            .await
+            .expect("existing link should insert");
+
+        // Act
+        revoke
+            .execute(&room)
+            .await
+            .expect("revoking the active link should succeed");
+        let outcome = create
+            .execute(CreateLinkRequest {
+                room: room.clone(),
+                sender,
+            })
+            .await
+            .expect("creating after revoke should succeed");
+
+        // Assert
+        assert_eq!(
+            outcome.link.token,
+            LinkToken::parse("link000000000000000001").expect("valid token should parse")
+        );
+        assert_ne!(outcome.link.id, existing.id);
+        assert_eq!(outcome.link.room, room);
+        assert_eq!(outcome.link.status, LinkStatus::Active);
+        assert_eq!(links.insert_count(), 1);
+        assert_eq!(
+            store
+                .find_active_by_room(&room)
+                .await
+                .expect("lookup should succeed"),
+            Some(outcome.link.clone())
+        );
+        let revoked = store
+            .find_by_token(&LinkToken::parse("existingToken000000001").expect("valid token"))
+            .await
+            .expect("lookup should succeed")
+            .expect("old link should remain stored");
+        assert_eq!(revoked.status, LinkStatus::Revoked);
     }
 
     #[tokio::test]
