@@ -32,9 +32,13 @@ const CALL_INTENT = UserIntent.JoinExistingCall;
 
 // Waiting for the host's "Join call" button instead of showing Element Call's
 // own lobby keeps the guest UI in control of when media capture starts.
+// Preloading would call getUserMedia at mount without a user gesture; Chrome
+// and Safari reject that with NotFoundError, blocking the guest from joining.
+// Media capture must happen on the Join click instead, and preload would also
+// prevent mic-less guests from joining just to listen.
 const CALL_CONFIG: ElementCallConfiguration = {
   ...configurationForIntent(CALL_INTENT),
-  preload: true,
+  preload: false,
   skipLobby: true,
 };
 
