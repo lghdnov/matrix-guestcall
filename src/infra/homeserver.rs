@@ -170,7 +170,15 @@ impl HomeserverPort for TuwunelHomeserver {
 
     async fn call_state(&self, room: &RoomId) -> Result<RoomCallState, HomeserverError> {
         let path = Self::room_state_path(room, CALL_MEMBER_STATE_EVENT_TYPE);
-        let body = self.request_as_bot(Method::GET, &path, &[], None).await?;
+        let body = match self.request_as_bot(Method::GET, &path, &[], None).await {
+            Ok(body) => body,
+            Err(HomeserverError::Api { status: 404, .. }) => {
+                return Ok(RoomCallState {
+                    memberships: Vec::new(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let content = parse_json(&body, "call member state")?;
         Ok(RoomCallState {
             memberships: parse_memberships(&content, Utc::now()),
@@ -634,6 +642,61 @@ mod tests {
 
         assert!(state.memberships.is_empty());
         assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_treat_missing_call_member_state_as_inactive() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "State event not found",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let state = hs
+            .call_state(&room())
+            .await
+            .expect("missing call member state should mean no active call");
+
+        assert!(state.memberships.is_empty());
+        assert!(!state.is_active(Utc::now()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_error_on_non_404_call_state() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path(CALL_MEMBER_STATE_PATH))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "not allowed",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let error = hs
+            .call_state(&room())
+            .await
+            .expect_err("non-404 errors must still fail");
+
+        match error {
+            HomeserverError::Api { status, body } => {
+                assert_eq!(status, 403);
+                assert!(body.contains("M_FORBIDDEN"));
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
         server.verify().await;
     }
 
