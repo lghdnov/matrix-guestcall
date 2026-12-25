@@ -9,6 +9,7 @@ export type JoinResponse = {
   user_id: string;
   room_id: string;
   access_token: string;
+  device_id: string;
   homeserver: string;
 };
 
@@ -121,6 +122,7 @@ function isJoinResponse(value: unknown): value is JoinResponse {
     typeof value.user_id === 'string' &&
     typeof value.room_id === 'string' &&
     typeof value.access_token === 'string' &&
+    typeof value.device_id === 'string' &&
     typeof value.homeserver === 'string'
   );
 }

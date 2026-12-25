@@ -29,7 +29,7 @@ pub(crate) async fn deactivate_guest(
     }
 
     let fresh_token = match homeserver.login(user).await {
-        Ok(token) => token,
+        Ok(login) => login.token,
         Err(error) => {
             tracing::warn!(
                 guest_user = user.as_str(),

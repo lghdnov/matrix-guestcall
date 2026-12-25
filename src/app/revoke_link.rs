@@ -89,7 +89,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
 
     use super::*;
-    use crate::app::ports::{HomeserverError, RepoError};
+    use crate::app::ports::{GuestLogin, HomeserverError, RepoError, Whoami};
     use crate::app::testing::{
         Call, FailingMarkSwept, FakeHomeserver, InMemoryGuests, InMemoryLinks, Operation,
     };
@@ -137,6 +137,7 @@ mod tests {
             SessionId::parse(raw_session).expect("valid session id should parse"),
             MatrixUserId::parse(raw_user).expect("valid user id should parse"),
             AccessToken::parse(raw_token).expect("valid access token should parse"),
+            None,
             GuestPassword::new(raw_password),
             at,
         )
@@ -234,7 +235,7 @@ mod tests {
             self.inner.ensure_power_level(room, user, min_pl).await
         }
 
-        async fn login(&self, user: &MatrixUserId) -> Result<AccessToken, HomeserverError> {
+        async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError> {
             self.inner.login(user).await
         }
 
@@ -264,7 +265,7 @@ mod tests {
             self.inner.deactivate(user, token, password).await
         }
 
-        async fn whoami(&self, token: &AccessToken) -> Result<MatrixUserId, HomeserverError> {
+        async fn whoami(&self, token: &AccessToken) -> Result<Whoami, HomeserverError> {
             self.inner.whoami(token).await
         }
 

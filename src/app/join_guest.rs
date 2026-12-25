@@ -13,11 +13,11 @@ use thiserror::Error;
 
 use crate::app::deactivation::deactivate_guest;
 use crate::app::ports::{
-    Clock, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
-    TokenGenerator,
+    Clock, GuestLogin, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
+    TokenGenerator, Whoami,
 };
 use crate::domain::guest::{Guest, GuestPassword};
-use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
+use crate::domain::ids::{AccessToken, DeviceId, LinkToken, MatrixUserId, RoomId, SessionId};
 use crate::domain::link::{Link, LinkUsable};
 
 /// Input of the join-guest use case.
@@ -47,6 +47,8 @@ pub struct JoinOutcome {
     pub room: RoomId,
     /// Access token for the guest session; never logged.
     pub token: AccessToken,
+    /// Homeserver device bound to the access token.
+    pub device_id: DeviceId,
     /// Homeserver client URL the web client connects to.
     pub homeserver: String,
 }
@@ -57,6 +59,7 @@ impl fmt::Debug for JoinOutcome {
             .field("user", &self.user)
             .field("room", &self.room)
             .field("token", &"REDACTED")
+            .field("device_id", &self.device_id)
             .field("homeserver", &self.homeserver)
             .finish()
     }
@@ -135,8 +138,18 @@ impl JoinGuest {
             .await?
         {
             match self.homeserver.whoami(&existing.token).await {
-                Ok(user) if user == existing.user => {
-                    return Ok(self.outcome(&existing.user, &link.room, &existing.token));
+                Ok(Whoami { user, device_id }) if user == existing.user => {
+                    let Some(device_id) = device_id.or_else(|| existing.device_id.clone()) else {
+                        return Err(JoinError::Homeserver(HomeserverError::Transport(
+                            "guest session is missing its device id".to_owned(),
+                        )));
+                    };
+                    return Ok(self.outcome(
+                        &existing.user,
+                        &link.room,
+                        &existing.token,
+                        device_id,
+                    ));
                 }
                 Ok(_) => tracing::info!(
                     guest_user = existing.user.as_str(),
@@ -156,15 +169,22 @@ impl JoinGuest {
             return Err(JoinError::GuestLimitReached);
         }
 
-        let guest = self.mint(&link, &request.session, now).await?;
-        Ok(self.outcome(&guest.user, &link.room, &guest.token))
+        let (guest, device_id) = self.mint(&link, &request.session, now).await?;
+        Ok(self.outcome(&guest.user, &link.room, &guest.token, device_id))
     }
 
-    fn outcome(&self, user: &MatrixUserId, room: &RoomId, token: &AccessToken) -> JoinOutcome {
+    fn outcome(
+        &self,
+        user: &MatrixUserId,
+        room: &RoomId,
+        token: &AccessToken,
+        device_id: DeviceId,
+    ) -> JoinOutcome {
         JoinOutcome {
             user: user.clone(),
             room: room.clone(),
             token: token.clone(),
+            device_id,
             homeserver: self.public_homeserver_url.clone(),
         }
     }
@@ -174,7 +194,7 @@ impl JoinGuest {
         link: &Link,
         session: &SessionId,
         now: DateTime<Utc>,
-    ) -> Result<Guest, JoinError> {
+    ) -> Result<(Guest, DeviceId), JoinError> {
         let localpart = self.tokens.guest_localpart();
         let password = self.tokens.guest_password();
         let user = self.homeserver.register_user(&localpart, &password).await?;
@@ -210,8 +230,8 @@ impl JoinGuest {
                 .await;
             return Err(error.into());
         }
-        let token = match self.homeserver.login(&user).await {
-            Ok(token) => token,
+        let GuestLogin { token, device_id } = match self.homeserver.login(&user).await {
+            Ok(login) => login,
             Err(error) => {
                 self.deactivate_registered_guest(&user, &password, None)
                     .await;
@@ -224,6 +244,7 @@ impl JoinGuest {
             session.clone(),
             user.clone(),
             token.clone(),
+            Some(device_id.clone()),
             password.clone(),
             now,
         );
@@ -232,7 +253,7 @@ impl JoinGuest {
                 .await;
             return Err(JoinError::Repo(error));
         }
-        Ok(guest)
+        Ok((guest, device_id))
     }
 
     /// Best-effort compensation for a guest user registered during a failed mint.
@@ -261,7 +282,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
 
     use super::*;
-    use crate::app::ports::{GuestRepository, HomeserverError, RepoError};
+    use crate::app::ports::{GuestRepository, HomeserverError, RepoError, Whoami};
     use crate::app::testing::{
         Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryGuests, InMemoryLinks,
         Operation,
@@ -269,7 +290,7 @@ mod tests {
     use crate::domain::call::RoomCallState;
     use crate::domain::guest::{Guest, GuestId, GuestPassword};
     use crate::domain::ids::{
-        AccessToken, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId,
+        AccessToken, DeviceId, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId,
     };
     use crate::domain::link::{Link, LinkId};
 
@@ -293,6 +314,10 @@ mod tests {
 
     fn token(raw: &str) -> AccessToken {
         AccessToken::parse(raw).expect("valid access token should parse")
+    }
+
+    fn device(raw: &str) -> DeviceId {
+        DeviceId::parse(raw).expect("valid device id should parse")
     }
 
     fn session() -> SessionId {
@@ -369,6 +394,7 @@ mod tests {
             SessionId::parse(raw_session).expect("valid session id should parse"),
             user(raw_user),
             token(raw_token),
+            None,
             GuestPassword::new(password),
             created_at(),
         )
@@ -402,6 +428,7 @@ mod tests {
         assert_eq!(outcome.user, minted_user());
         assert_eq!(outcome.room, room());
         assert_eq!(outcome.token, token("fake-access-token-1"));
+        assert_eq!(outcome.device_id, device("fake-device-1"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         assert_eq!(
             fx.homeserver.calls().await,
@@ -441,6 +468,7 @@ mod tests {
         assert_eq!(stored.session, session());
         assert_eq!(stored.user, minted_user());
         assert_eq!(stored.token, token("fake-access-token-1"));
+        assert_eq!(stored.device_id, Some(device("fake-device-1")));
         assert_eq!(stored.password, minted_password());
         assert_eq!(stored.created_at, created_at());
         assert_eq!(
@@ -779,6 +807,7 @@ mod tests {
             session(),
             stored_user.clone(),
             stored_token.clone(),
+            None,
             GuestPassword::new("stored-password"),
             created_at(),
         );
@@ -787,7 +816,13 @@ mod tests {
             .await
             .expect("guest insert should succeed");
         fx.homeserver
-            .script_whoami(&stored_token, Ok(stored_user.clone()))
+            .script_whoami(
+                &stored_token,
+                Ok(Whoami {
+                    user: stored_user.clone(),
+                    device_id: Some(device("whoami-device")),
+                }),
+            )
             .await;
 
         // Act
@@ -801,6 +836,7 @@ mod tests {
         assert_eq!(outcome.user, stored_user);
         assert_eq!(outcome.room, room());
         assert_eq!(outcome.token, stored_token);
+        assert_eq!(outcome.device_id, device("whoami-device"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         let calls = fx.homeserver.calls().await;
         assert!(
@@ -821,6 +857,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_reuse_guest_with_stored_device_id_when_whoami_omits_it() {
+        // Arrange
+        let fx = fixture();
+        let link = link();
+        fx.links
+            .insert(&link)
+            .await
+            .expect("link insert should succeed");
+        let stored_user = user("@guest_0123456789abcdef:example.com");
+        let stored_token = token("stored-access-token");
+        let stored = Guest::new(
+            link.id,
+            session(),
+            stored_user.clone(),
+            stored_token.clone(),
+            Some(device("stored-device")),
+            GuestPassword::new("stored-password"),
+            created_at(),
+        );
+        fx.guests
+            .insert(&stored)
+            .await
+            .expect("guest insert should succeed");
+        fx.homeserver
+            .script_whoami(
+                &stored_token,
+                Ok(Whoami {
+                    user: stored_user.clone(),
+                    device_id: None,
+                }),
+            )
+            .await;
+
+        // Act
+        let outcome = fx
+            .use_case
+            .execute(request())
+            .await
+            .expect("reuse with stored device should succeed");
+
+        // Assert
+        assert_eq!(outcome.user, stored_user);
+        assert_eq!(outcome.token, stored_token);
+        assert_eq!(outcome.device_id, device("stored-device"));
+    }
+
+    #[tokio::test]
+    async fn should_fail_when_reused_guest_has_no_device_id_anywhere() {
+        // Arrange
+        let fx = fixture();
+        let link = link();
+        fx.links
+            .insert(&link)
+            .await
+            .expect("link insert should succeed");
+        let stored_user = user("@guest_0123456789abcdef:example.com");
+        let stored_token = token("stored-access-token");
+        let stored = Guest::new(
+            link.id,
+            session(),
+            stored_user.clone(),
+            stored_token.clone(),
+            None,
+            GuestPassword::new("stored-password"),
+            created_at(),
+        );
+        fx.guests
+            .insert(&stored)
+            .await
+            .expect("guest insert should succeed");
+        fx.homeserver
+            .script_whoami(
+                &stored_token,
+                Ok(Whoami {
+                    user: stored_user,
+                    device_id: None,
+                }),
+            )
+            .await;
+
+        // Act
+        let error = fx
+            .use_case
+            .execute(request())
+            .await
+            .expect_err("missing device id should fail");
+
+        // Assert
+        assert!(matches!(error, JoinError::Homeserver(_)));
+    }
+
+    #[tokio::test]
     async fn should_mint_replacement_on_full_link_when_token_dead() {
         // Arrange
         let fx = fixture();
@@ -837,6 +965,7 @@ mod tests {
             session(),
             stale_user.clone(),
             stale_token.clone(),
+            None,
             stale_password.clone(),
             created_at(),
         );
@@ -865,6 +994,7 @@ mod tests {
         assert_eq!(outcome.user, minted_user());
         assert_eq!(outcome.room, room());
         assert_eq!(outcome.token, token("fake-access-token-2"));
+        assert_eq!(outcome.device_id, device("fake-device-2"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         assert_eq!(
             fx.homeserver.calls().await,
@@ -912,6 +1042,7 @@ mod tests {
             .expect("replacement should be stored");
         assert_eq!(stored.user, minted_user());
         assert_eq!(stored.token, token("fake-access-token-2"));
+        assert_eq!(stored.device_id, Some(device("fake-device-2")));
         assert_eq!(stored.password, minted_password());
         assert_eq!(
             fx.guests
@@ -939,6 +1070,7 @@ mod tests {
             session(),
             stale_user.clone(),
             stale_token.clone(),
+            None,
             stale_password.clone(),
             created_at(),
         );
@@ -967,6 +1099,7 @@ mod tests {
         assert_eq!(outcome.user, minted_user());
         assert_eq!(outcome.room, room());
         assert_eq!(outcome.token, token("fake-access-token-2"));
+        assert_eq!(outcome.device_id, device("fake-device-2"));
         assert_eq!(outcome.homeserver, HOMESERVER_URL);
         assert_eq!(
             fx.homeserver.calls().await,
@@ -1041,6 +1174,7 @@ mod tests {
             session(),
             stale_user.clone(),
             stale_token.clone(),
+            None,
             stale_password.clone(),
             created_at(),
         );
@@ -1050,7 +1184,13 @@ mod tests {
             .expect("guest insert should succeed");
         let other_user = user("@guest_fedcba9876543210:example.com");
         fx.homeserver
-            .script_whoami(&stale_token, Ok(other_user))
+            .script_whoami(
+                &stale_token,
+                Ok(Whoami {
+                    user: other_user,
+                    device_id: None,
+                }),
+            )
             .await;
 
         // Act

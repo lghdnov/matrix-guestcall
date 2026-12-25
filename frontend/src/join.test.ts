@@ -8,6 +8,7 @@ const JOIN_RESPONSE: JoinResponse = {
   user_id: '@guest_0123456789abcdef:example.com',
   room_id: '!room:example.com',
   access_token: 'syt_guest_access_token',
+  device_id: 'GUESTDEVICE',
   homeserver: 'https://matrix.example.com',
 };
 
@@ -137,6 +138,18 @@ describe('joinByToken', () => {
 
   it('should report malformed success body as internal error', async () => {
     mockFetch([jsonResponse({ error: 'no session' }, 401), jsonResponse({ user_id: 'only' }, 200)]);
+
+    const failure = await joinFailure(TOKEN);
+
+    expect(failure.error.type).toBe('internal');
+  });
+
+  it('should reject join response without device_id', async () => {
+    const { device_id: _omit, ...withoutDevice } = JOIN_RESPONSE;
+    mockFetch([
+      jsonResponse({ error: 'no session' }, 401),
+      jsonResponse(withoutDevice, 200),
+    ]);
 
     const failure = await joinFailure(TOKEN);
 

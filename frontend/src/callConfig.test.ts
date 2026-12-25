@@ -7,6 +7,7 @@ const JOIN_RESPONSE: JoinResponse = {
   user_id: '@guest_0123456789abcdef:example.com',
   room_id: '!room:example.com',
   access_token: 'syt_guest_access_token',
+  device_id: 'GUESTDEVICE',
   homeserver: 'https://matrix.example.com',
 };
 

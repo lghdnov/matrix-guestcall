@@ -67,6 +67,7 @@ export function App() {
         baseUrl: join.homeserver,
         accessToken: join.access_token,
         userId: join.user_id,
+        deviceId: join.device_id,
       });
       client = matrixClient;
       setClient(matrixClient);

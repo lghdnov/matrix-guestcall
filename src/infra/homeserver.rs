@@ -21,10 +21,10 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::ports::{HomeserverError, HomeserverPort};
+use crate::app::ports::{GuestLogin, HomeserverError, HomeserverPort, Whoami};
 use crate::domain::call::{Membership, RoomCallState};
 use crate::domain::guest::GuestPassword;
-use crate::domain::ids::{AccessToken, GuestLocalpart, MatrixUserId, RoomId};
+use crate::domain::ids::{AccessToken, DeviceId, GuestLocalpart, MatrixUserId, RoomId};
 
 const CLIENT_API_PREFIX: &str = "/_matrix/client/v3";
 const APPLICATION_SERVICE_LOGIN_TYPE: &str = "m.login.application_service";
@@ -261,7 +261,7 @@ impl HomeserverPort for TuwunelHomeserver {
         Ok(())
     }
 
-    async fn login(&self, user: &MatrixUserId) -> Result<AccessToken, HomeserverError> {
+    async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError> {
         let body = json!({
             "type": APPLICATION_SERVICE_LOGIN_TYPE,
             "identifier": {
@@ -274,11 +274,16 @@ impl HomeserverPort for TuwunelHomeserver {
             .await?;
         let parsed = parse_json(&response, "login")?;
         let token = required_str(&parsed, "access_token", "login")?;
-        AccessToken::parse(token).map_err(|_| {
+        let token = AccessToken::parse(token).map_err(|_| {
             HomeserverError::Transport(
                 "login response contained an invalid access token".to_owned(),
             )
-        })
+        })?;
+        let device = required_str(&parsed, "device_id", "login")?;
+        let device_id = DeviceId::parse(device).map_err(|_| {
+            HomeserverError::Transport("login response contained an invalid device_id".to_owned())
+        })?;
+        Ok(GuestLogin { token, device_id })
     }
 
     async fn deactivate(
@@ -308,15 +313,29 @@ impl HomeserverPort for TuwunelHomeserver {
         Ok(())
     }
 
-    async fn whoami(&self, token: &AccessToken) -> Result<MatrixUserId, HomeserverError> {
+    async fn whoami(&self, token: &AccessToken) -> Result<Whoami, HomeserverError> {
         let response = self
             .request(Method::GET, "/account/whoami", &[], token.as_str(), None)
             .await?;
         let parsed = parse_json(&response, "whoami")?;
         let user_id = required_str(&parsed, "user_id", "whoami")?;
-        MatrixUserId::parse(user_id).map_err(|_| {
+        let user = MatrixUserId::parse(user_id).map_err(|_| {
             HomeserverError::Transport(format!("invalid user_id in whoami response: {user_id:?}"))
-        })
+        })?;
+        let device_id = match parsed.get("device_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(DeviceId::parse(raw).map_err(|_| {
+                HomeserverError::Transport(
+                    "whoami response contained an invalid device_id".to_owned(),
+                )
+            })?),
+            Some(_) => {
+                return Err(HomeserverError::Transport(
+                    "whoami response contained a non-string device_id".to_owned(),
+                ));
+            }
+        };
+        Ok(Whoami { user, device_id })
     }
 
     async fn send_text(&self, room: &RoomId, body: &str) -> Result<(), HomeserverError> {
@@ -550,9 +569,10 @@ mod tests {
             .await;
 
         let hs = homeserver(&server);
-        let token = hs.login(&user).await.expect("login should succeed");
+        let login = hs.login(&user).await.expect("login should succeed");
 
-        assert_eq!(token.as_str(), "guest-access-token");
+        assert_eq!(login.token.as_str(), "guest-access-token");
+        assert_eq!(login.device_id.as_str(), "GUESTDEVICE");
         server.verify().await;
     }
 
@@ -1589,7 +1609,10 @@ mod tests {
             .and(path("/_matrix/client/v3/account/whoami"))
             .and(bearer_token("guest-access-token"))
             .and(query_param_is_missing("user_id"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"user_id": GUEST_USER})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id": GUEST_USER,
+                "device_id": "GUESTDEVICE",
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -1597,7 +1620,41 @@ mod tests {
         let hs = homeserver(&server);
         let resolved = hs.whoami(&token).await.expect("whoami should succeed");
 
-        assert_eq!(resolved, guest_user());
+        assert_eq!(
+            resolved,
+            Whoami {
+                user: guest_user(),
+                device_id: Some(DeviceId::parse("GUESTDEVICE").expect("device id should parse")),
+            }
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_treat_missing_whoami_device_id_as_none() {
+        let server = MockServer::start().await;
+        let token = AccessToken::parse("guest-access-token").expect("token should parse");
+
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/account/whoami"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id": GUEST_USER,
+                "device_id": null,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let resolved = hs.whoami(&token).await.expect("whoami should succeed");
+
+        assert_eq!(
+            resolved,
+            Whoami {
+                user: guest_user(),
+                device_id: None,
+            }
+        );
         server.verify().await;
     }
 

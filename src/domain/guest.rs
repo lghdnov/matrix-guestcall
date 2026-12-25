@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::domain::ids::{AccessToken, MatrixUserId, SessionId};
+use crate::domain::ids::{AccessToken, DeviceId, MatrixUserId, SessionId};
 use crate::domain::link::LinkId;
 
 /// Unique identifier of a guest.
@@ -50,6 +50,8 @@ pub struct Guest {
     pub user: MatrixUserId,
     /// Access token stored for the session.
     pub token: AccessToken,
+    /// Homeserver device bound to the stored access token, when known.
+    pub device_id: Option<DeviceId>,
     /// Password registered with the homeserver; never logged.
     pub password: GuestPassword,
     /// Creation timestamp.
@@ -58,11 +60,13 @@ pub struct Guest {
 
 impl Guest {
     /// Creates a guest with a freshly generated [`GuestId`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         link: LinkId,
         session: SessionId,
         user: MatrixUserId,
         token: AccessToken,
+        device_id: Option<DeviceId>,
         password: GuestPassword,
         now: DateTime<Utc>,
     ) -> Self {
@@ -72,6 +76,7 @@ impl Guest {
             session,
             user,
             token,
+            device_id,
             password,
             created_at: now,
         }
@@ -81,7 +86,7 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ids::{AccessToken, MatrixUserId, SessionId};
+    use crate::domain::ids::{AccessToken, DeviceId, MatrixUserId, SessionId};
     use chrono::DateTime;
     use uuid::Uuid;
 
@@ -93,6 +98,7 @@ mod tests {
         let user = MatrixUserId::parse("@guest_0123456789abcdef:example.com")
             .expect("valid user id should parse");
         let token = AccessToken::parse("syt_token").expect("valid access token should parse");
+        let device_id = DeviceId::parse("GUESTDEVICE").expect("valid device id should parse");
         let password = GuestPassword::new("super-secret-password");
         let now = DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp should build");
 
@@ -101,6 +107,7 @@ mod tests {
             session.clone(),
             user.clone(),
             token.clone(),
+            Some(device_id.clone()),
             password.clone(),
             now,
         );
@@ -109,6 +116,7 @@ mod tests {
         assert_eq!(guest.session, session);
         assert_eq!(guest.user, user);
         assert_eq!(guest.token, token);
+        assert_eq!(guest.device_id, Some(device_id));
         assert_eq!(guest.password, password);
         assert_eq!(guest.created_at, now);
         assert_ne!(guest.id, GuestId(Uuid::from_u128(0)));

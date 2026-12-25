@@ -121,6 +121,25 @@ impl AccessToken {
     }
 }
 
+/// Opaque homeserver device identifier issued with a guest login.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    /// Parses a device identifier, which must be non-empty without whitespace or controls.
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DomainError::InvalidToken);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the underlying device identifier.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Opaque 128-bit link token encoded as 22 base64url characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LinkToken(String);
@@ -291,6 +310,21 @@ mod tests {
         assert_eq!(access.as_str(), "syt_token");
         assert!(matches!(
             AccessToken::parse(""),
+            Err(DomainError::InvalidToken)
+        ));
+    }
+
+    #[test]
+    fn should_validate_device_id() {
+        let accepted = DeviceId::parse("thGmmuXIXh").expect("valid device id should parse");
+
+        assert_eq!(accepted.as_str(), "thGmmuXIXh");
+        assert!(matches!(
+            DeviceId::parse(""),
+            Err(DomainError::InvalidToken)
+        ));
+        assert!(matches!(
+            DeviceId::parse("has space"),
             Err(DomainError::InvalidToken)
         ));
     }

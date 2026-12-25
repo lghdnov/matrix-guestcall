@@ -19,14 +19,14 @@ use uuid::Uuid;
 
 use crate::app::ports::{GuestRepository, LinkRepository, RepoError};
 use crate::domain::guest::{Guest, GuestId, GuestPassword};
-use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
+use crate::domain::ids::{AccessToken, DeviceId, LinkToken, MatrixUserId, RoomId, SessionId};
 use crate::domain::link::{Link, LinkId, LinkStatus, LinkUsable, Reason};
 
 const MAX_POOL_CONNECTIONS: u32 = 5;
 
 const LINK_COLUMNS: &str = "id, room_id, token, created_at, expires_at, max_guests, status";
 const GUEST_COLUMNS: &str =
-    "id, link_id, session_id, user_id, access_token, password, created_at, swept_at";
+    "id, link_id, session_id, user_id, access_token, device_id, password, created_at, swept_at";
 
 /// Errors produced while opening or migrating the SQLite database.
 #[derive(Debug, thiserror::Error)]
@@ -231,18 +231,19 @@ impl GuestRepository for SqliteGuests {
     async fn insert(&self, guest: &Guest) -> Result<(), RepoError> {
         sqlx::query(
             "INSERT INTO guests \
-             (id, link_id, session_id, user_id, access_token, password, created_at, swept_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+             (id, link_id, session_id, user_id, access_token, device_id, password, created_at, swept_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL) \
              ON CONFLICT (link_id, session_id) DO UPDATE SET \
                id = excluded.id, user_id = excluded.user_id, \
-               access_token = excluded.access_token, password = excluded.password, \
-               created_at = excluded.created_at, swept_at = NULL",
+               access_token = excluded.access_token, device_id = excluded.device_id, \
+               password = excluded.password, created_at = excluded.created_at, swept_at = NULL",
         )
         .bind(guest.id.0.to_string())
         .bind(guest.link.0.to_string())
         .bind(guest.session.as_str())
         .bind(guest.user.as_str())
         .bind(guest.token.as_str())
+        .bind(guest.device_id.as_ref().map(DeviceId::as_str))
         .bind(guest.password.expose_secret())
         .bind(format_timestamp(guest.created_at))
         .execute(&self.pool)
@@ -380,6 +381,13 @@ fn map_guest(row: &SqliteRow) -> Result<Guest, RepoError> {
         })?,
         token: AccessToken::parse(&column_text(row, "access_token")?)
             .map_err(|error| RepoError::Storage(format!("invalid stored access token: {error}")))?,
+        device_id: read_optional_text(row, "device_id")?
+            .map(|raw| {
+                DeviceId::parse(&raw).map_err(|error| {
+                    RepoError::Storage(format!("invalid stored device id: {error}"))
+                })
+            })
+            .transpose()?,
         password: GuestPassword::new(column_text(row, "password")?),
         created_at: parse_timestamp(&column_text(row, "created_at")?, "created_at")?,
     })
@@ -396,7 +404,7 @@ mod tests {
     use super::*;
     use crate::app::ports::{GuestRepository, LinkRepository, RepoError};
     use crate::domain::guest::{Guest, GuestPassword};
-    use crate::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
+    use crate::domain::ids::{AccessToken, DeviceId, LinkToken, MatrixUserId, RoomId, SessionId};
     use crate::domain::link::{Link, LinkId, LinkStatus};
 
     struct TestDb {
@@ -442,6 +450,7 @@ mod tests {
             SessionId::parse(raw_session).expect("valid session id should parse"),
             MatrixUserId::parse(raw_user).expect("valid user id should parse"),
             AccessToken::parse(raw_token).expect("valid access token should parse"),
+            None,
             GuestPassword::new(raw_password),
             at,
         )
@@ -640,6 +649,7 @@ mod tests {
             SessionId::parse("sess000000000000000009").expect("valid session"),
             MatrixUserId::parse("@guest_0000000000000009:example.com").expect("valid user"),
             AccessToken::parse("stored-token-9").expect("valid token"),
+            None,
             GuestPassword::new("pw-9"),
             created,
         );
@@ -727,6 +737,7 @@ mod tests {
             session.clone(),
             MatrixUserId::parse("@guest_0000000000000002:example.com").expect("valid user"),
             AccessToken::parse("stored-token-2").expect("valid token"),
+            None,
             GuestPassword::new("pw-2"),
             created + chrono::TimeDelta::seconds(5),
         );
@@ -1088,6 +1099,130 @@ mod tests {
             .await
             .expect("seen_at should be readable");
         assert!(DateTime::parse_from_rfc3339(&seen_at).is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_persist_guest_device_id() {
+        // Arrange
+        let db = test_db().await;
+        let links = SqliteLinks::new(db.pool.clone());
+        let guests = SqliteGuests::new(db.pool.clone());
+        let created = created_at();
+        let owner = link(
+            "!room:example.com",
+            "link000000000000000001",
+            created,
+            600,
+            5,
+        );
+        links
+            .insert(&owner)
+            .await
+            .expect("link insert should succeed");
+        let device_id = DeviceId::parse("GUESTDEVICE").expect("valid device id should parse");
+        let stored = Guest::new(
+            owner.id,
+            SessionId::parse("sess000000000000000001").expect("valid session id should parse"),
+            MatrixUserId::parse("@guest_0000000000000001:example.com")
+                .expect("valid user id should parse"),
+            AccessToken::parse("stored-token-1").expect("valid access token should parse"),
+            Some(device_id.clone()),
+            GuestPassword::new("pw-1"),
+            created,
+        );
+
+        // Act
+        guests
+            .insert(&stored)
+            .await
+            .expect("guest insert should succeed");
+        let found = guests
+            .find_by_session_and_link(
+                &SessionId::parse("sess000000000000000001").expect("valid session id"),
+                &owner.id,
+            )
+            .await
+            .expect("lookup should succeed")
+            .expect("guest should exist");
+        let raw: Option<String> = sqlx::query_scalar("SELECT device_id FROM guests WHERE id = ?")
+            .bind(stored.id.0.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .expect("device_id column should be readable");
+
+        // Assert
+        assert_eq!(found.device_id, Some(device_id));
+        assert_eq!(raw.as_deref(), Some("GUESTDEVICE"));
+    }
+
+    #[tokio::test]
+    async fn should_apply_device_id_migration_to_existing_guest_rows() {
+        // Arrange: a database at the initial schema with an existing guest row
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let url = format!("sqlite://{}", dir.path().join("legacy.db").display());
+        let options = SqliteConnectOptions::from_str(&url)
+            .expect("sqlite options should parse")
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(MAX_POOL_CONNECTIONS)
+            .connect_with(options)
+            .await
+            .expect("legacy database should connect");
+        sqlx::raw_sql(include_str!("../../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await
+            .expect("initial migration should apply");
+        sqlx::query(
+            "INSERT INTO links \
+             (id, room_id, token, created_at, expires_at, max_guests, status) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::from_u128(1).to_string())
+        .bind("!room:example.com")
+        .bind("link000000000000000001")
+        .bind(format_timestamp(created_at()))
+        .bind(format_timestamp(
+            created_at() + chrono::TimeDelta::seconds(600),
+        ))
+        .bind(5_i64)
+        .bind("active")
+        .execute(&pool)
+        .await
+        .expect("legacy link should insert");
+        sqlx::query(
+            "INSERT INTO guests \
+             (id, link_id, session_id, user_id, access_token, password, created_at, swept_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .bind(uuid::Uuid::from_u128(2).to_string())
+        .bind(uuid::Uuid::from_u128(1).to_string())
+        .bind("sess000000000000000001")
+        .bind("@guest_0000000000000001:example.com")
+        .bind("stored-token-1")
+        .bind("pw-1")
+        .bind(format_timestamp(created_at()))
+        .execute(&pool)
+        .await
+        .expect("legacy guest should insert");
+
+        // Act
+        sqlx::raw_sql(include_str!("../../migrations/0002_guest_device_id.sql"))
+            .execute(&pool)
+            .await
+            .expect("device_id migration should apply on existing rows");
+        let guests = SqliteGuests::new(pool.clone());
+        let found = guests
+            .find_by_session_and_link(
+                &SessionId::parse("sess000000000000000001").expect("valid session id"),
+                &LinkId(uuid::Uuid::from_u128(1)),
+            )
+            .await
+            .expect("lookup should succeed")
+            .expect("existing guest should remain readable");
+
+        // Assert
+        assert_eq!(found.device_id, None);
+        pool.close().await;
     }
 
     #[tokio::test]

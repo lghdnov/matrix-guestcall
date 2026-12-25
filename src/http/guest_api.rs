@@ -174,6 +174,7 @@ fn joined_response(outcome: JoinOutcome, session: Option<&SessionId>) -> Respons
             "user_id": outcome.user.as_str(),
             "room_id": outcome.room.as_str(),
             "access_token": outcome.token.as_str(),
+            "device_id": outcome.device_id.as_str(),
             "homeserver": outcome.homeserver,
         })),
     )
@@ -434,6 +435,7 @@ mod tests {
                 "user_id": "@guest_0000000000000001:example.com",
                 "room_id": ROOM,
                 "access_token": "fake-access-token-1",
+                "device_id": "fake-device-1",
                 "homeserver": HOMESERVER_URL,
             })
         );
@@ -456,6 +458,10 @@ mod tests {
             .expect("lookup should succeed")
             .expect("guest should be stored under the cookie session");
         assert_eq!(stored.user.as_str(), "@guest_0000000000000001:example.com");
+        assert_eq!(
+            stored.device_id.as_ref().map(|id| id.as_str()),
+            Some("fake-device-1")
+        );
     }
 
     #[tokio::test]
@@ -540,6 +546,7 @@ mod tests {
             MatrixUserId::parse("@guest_0000000000000009:example.com")
                 .expect("valid user id should parse"),
             AccessToken::parse("stored-access-token").expect("valid token should parse"),
+            None,
             GuestPassword::new("stored-password"),
             created_at(),
         );

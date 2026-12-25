@@ -22,12 +22,14 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::Mutex;
 
 use crate::app::ports::{
-    Clock, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
-    TokenGenerator,
+    Clock, GuestLogin, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
+    TokenGenerator, Whoami,
 };
 use crate::domain::call::{Membership, RoomCallState};
 use crate::domain::guest::{Guest, GuestId, GuestPassword};
-use crate::domain::ids::{AccessToken, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId};
+use crate::domain::ids::{
+    AccessToken, DeviceId, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId,
+};
 use crate::domain::link::{Link, LinkId, LinkStatus, LinkUsable, Reason};
 
 /// Server name appended to guest localparts by [`FakeHomeserver::register_user`].
@@ -257,9 +259,9 @@ struct FakeHomeserverState {
     bot_power_levels: HashMap<RoomId, i64>,
     required_call_member_power_levels: HashMap<RoomId, i64>,
     call_states: HashMap<RoomId, RoomCallState>,
-    scripted_login_tokens: HashMap<MatrixUserId, AccessToken>,
-    scripted_whoami: HashMap<AccessToken, Result<MatrixUserId, HomeserverError>>,
-    issued_tokens: HashMap<AccessToken, MatrixUserId>,
+    scripted_logins: HashMap<MatrixUserId, GuestLogin>,
+    scripted_whoami: HashMap<AccessToken, Result<Whoami, HomeserverError>>,
+    issued_tokens: HashMap<AccessToken, Whoami>,
     failures: HashMap<Operation, HomeserverError>,
     next_login_token: u64,
 }
@@ -274,8 +276,9 @@ struct FakeHomeserverState {
 ///   [`DEFAULT_REQUIRED_CALL_MEMBER_POWER_LEVEL`] (50);
 /// - `call_state` returns a single non-expiring membership (active call);
 /// - `register_user` returns `@<localpart>:example.com`;
-/// - `login` issues sequential tokens `fake-access-token-1`, `-2`, ... and
-///   `whoami` resolves those tokens back to the logged-in user;
+/// - `login` issues sequential tokens `fake-access-token-1`, `-2`, ... with
+///   devices `fake-device-1`, `-2`, ... and `whoami` resolves those tokens
+///   back to the logged-in user and device;
 /// - mutating calls succeed.
 ///
 /// Every homeserver call is appended to the recorded call log before any
@@ -351,20 +354,27 @@ impl FakeHomeserver {
             .insert(room.clone(), state);
     }
 
-    /// Makes `login(user)` return `token` instead of a sequential token.
-    pub async fn script_login(&self, user: &MatrixUserId, token: &AccessToken) {
-        self.state
-            .lock()
-            .await
-            .scripted_login_tokens
-            .insert(user.clone(), token.clone());
+    /// Makes `login(user)` return the scripted token and device.
+    pub async fn script_login(
+        &self,
+        user: &MatrixUserId,
+        token: &AccessToken,
+        device_id: &DeviceId,
+    ) {
+        self.state.lock().await.scripted_logins.insert(
+            user.clone(),
+            GuestLogin {
+                token: token.clone(),
+                device_id: device_id.clone(),
+            },
+        );
     }
 
     /// Overrides `whoami(token)` with `result`.
     pub async fn script_whoami(
         &self,
         token: &AccessToken,
-        result: Result<MatrixUserId, HomeserverError>,
+        result: Result<Whoami, HomeserverError>,
     ) {
         self.state
             .lock()
@@ -526,24 +536,37 @@ impl HomeserverPort for FakeHomeserver {
         fail_if_scripted(&state, Operation::EnsurePowerLevel)
     }
 
-    async fn login(&self, user: &MatrixUserId) -> Result<AccessToken, HomeserverError> {
+    async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError> {
         self.record(Call::Login { user: user.clone() }).await;
         let mut state = self.state.lock().await;
         fail_if_scripted(&state, Operation::Login)?;
-        let scripted = state.scripted_login_tokens.get(user).cloned();
-        let token = match scripted {
-            Some(token) => token,
+        let scripted = state.scripted_logins.get(user).cloned();
+        let login = match scripted {
+            Some(login) => login,
             None => {
                 state.next_login_token += 1;
-                AccessToken::parse(&format!("fake-access-token-{}", state.next_login_token))
+                let token =
+                    AccessToken::parse(&format!("fake-access-token-{}", state.next_login_token))
+                        .map_err(|error| HomeserverError::Api {
+                            status: 500,
+                            body: format!("fake homeserver could not build access token: {error}"),
+                        })?;
+                let device_id = DeviceId::parse(&format!("fake-device-{}", state.next_login_token))
                     .map_err(|error| HomeserverError::Api {
                         status: 500,
-                        body: format!("fake homeserver could not build access token: {error}"),
-                    })?
+                        body: format!("fake homeserver could not build device id: {error}"),
+                    })?;
+                GuestLogin { token, device_id }
             }
         };
-        state.issued_tokens.insert(token.clone(), user.clone());
-        Ok(token)
+        state.issued_tokens.insert(
+            login.token.clone(),
+            Whoami {
+                user: user.clone(),
+                device_id: Some(login.device_id.clone()),
+            },
+        );
+        Ok(login)
     }
 
     async fn deactivate(
@@ -562,7 +585,7 @@ impl HomeserverPort for FakeHomeserver {
         fail_if_scripted(&state, Operation::Deactivate)
     }
 
-    async fn whoami(&self, token: &AccessToken) -> Result<MatrixUserId, HomeserverError> {
+    async fn whoami(&self, token: &AccessToken) -> Result<Whoami, HomeserverError> {
         self.record(Call::Whoami {
             token: token.clone(),
         })
@@ -573,7 +596,7 @@ impl HomeserverPort for FakeHomeserver {
         }
         fail_if_scripted(&state, Operation::Whoami)?;
         match state.issued_tokens.get(token) {
-            Some(user) => Ok(user.clone()),
+            Some(session) => Ok(session.clone()),
             None => Err(HomeserverError::Api {
                 status: 401,
                 body: "M_UNKNOWN_TOKEN".to_owned(),
@@ -947,11 +970,16 @@ mod tests {
         hs.ensure_power_level(&room_id, &registered, 0)
             .await
             .expect("ensure_power_level should succeed");
-        let token = hs.login(&registered).await.expect("login should succeed");
+        let login = hs.login(&registered).await.expect("login should succeed");
+        let token = login.token.clone();
         assert_eq!(token.as_str(), "fake-access-token-1");
+        assert_eq!(login.device_id.as_str(), "fake-device-1");
         assert_eq!(
             hs.whoami(&token).await.expect("whoami should succeed"),
-            registered
+            Whoami {
+                user: registered.clone(),
+                device_id: Some(login.device_id),
+            }
         );
         assert_eq!(
             hs.user_power_level(&room_id, &registered)
@@ -1045,13 +1073,35 @@ mod tests {
 
         let scripted_token =
             AccessToken::parse("scripted-token").expect("valid access token should parse");
-        hs.script_login(&guest, &scripted_token).await;
-        assert_eq!(hs.login(&guest).await, Ok(scripted_token));
+        let scripted_device =
+            DeviceId::parse("SCRIPTEDDEVICE").expect("valid device id should parse");
+        hs.script_login(&guest, &scripted_token, &scripted_device)
+            .await;
+        assert_eq!(
+            hs.login(&guest).await,
+            Ok(GuestLogin {
+                token: scripted_token,
+                device_id: scripted_device.clone(),
+            })
+        );
 
         let dead_token = AccessToken::parse("dead-token").expect("valid access token should parse");
         let other = user("@other:example.com");
-        hs.script_whoami(&dead_token, Ok(other.clone())).await;
-        assert_eq!(hs.whoami(&dead_token).await, Ok(other));
+        hs.script_whoami(
+            &dead_token,
+            Ok(Whoami {
+                user: other.clone(),
+                device_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            hs.whoami(&dead_token).await,
+            Ok(Whoami {
+                user: other,
+                device_id: None,
+            })
+        );
 
         let unknown = AccessToken::parse("unknown-token").expect("valid access token should parse");
         assert!(matches!(
@@ -1124,6 +1174,7 @@ mod tests {
             session.clone(),
             guest_user.clone(),
             token.clone(),
+            None,
             GuestPassword::new("pw-1"),
             at(1_000),
         );
@@ -1156,6 +1207,7 @@ mod tests {
             session.clone(),
             guest_user,
             token,
+            None,
             GuestPassword::new("pw-2"),
             at(1_001),
         );
@@ -1213,6 +1265,7 @@ mod tests {
             SessionId::parse("sess000000000000000001").expect("valid session"),
             user("@guest_0123456789abcdef:example.com"),
             AccessToken::parse("fake-access-token-1").expect("valid access token"),
+            None,
             GuestPassword::new("pw"),
             created,
         );
@@ -1246,6 +1299,7 @@ mod tests {
             SessionId::parse("sess000000000000000001").expect("valid session"),
             user("@guest_0123456789abcdef:example.com"),
             AccessToken::parse("fake-access-token-1").expect("valid access token"),
+            None,
             GuestPassword::new("pw-1"),
             created,
         );
@@ -1254,6 +1308,7 @@ mod tests {
             SessionId::parse("sess000000000000000002").expect("valid session"),
             user("@guest_fedcba9876543210:example.com"),
             AccessToken::parse("fake-access-token-2").expect("valid access token"),
+            None,
             GuestPassword::new("pw-2"),
             created + TimeDelta::seconds(1),
         );
@@ -1324,6 +1379,7 @@ mod tests {
             SessionId::parse("sess000000000000000001").expect("valid session"),
             user("@guest_0123456789abcdef:example.com"),
             AccessToken::parse("fake-access-token-1").expect("valid access token"),
+            None,
             GuestPassword::new("pw-1"),
             created,
         );
@@ -1332,6 +1388,7 @@ mod tests {
             SessionId::parse("sess000000000000000002").expect("valid session"),
             user("@guest_fedcba9876543210:example.com"),
             AccessToken::parse("fake-access-token-2").expect("valid access token"),
+            None,
             GuestPassword::new("pw-2"),
             created,
         );

@@ -209,6 +209,7 @@ async fn should_join_and_reuse_session_end_to_end() {
             "user_id": "@guest_0000000000000001:example.com",
             "room_id": ROOM,
             "access_token": "fake-access-token-1",
+            "device_id": "fake-device-1",
             "homeserver": HOMESERVER_URL,
         })
     );
@@ -248,6 +249,10 @@ async fn should_join_and_reuse_session_end_to_end() {
         .expect("lookup should succeed")
         .expect("guest should be persisted in sqlite");
     assert_eq!(stored.user.as_str(), "@guest_0000000000000001:example.com");
+    assert_eq!(
+        stored.device_id.as_ref().map(|id| id.as_str()),
+        Some("fake-device-1")
+    );
     let guest_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guests")
         .fetch_one(&fx.pool)
         .await
@@ -290,6 +295,7 @@ async fn should_return_409_when_guest_limit_reached_end_to_end() {
         MatrixUserId::parse("@guest_0000000000000009:example.com")
             .expect("valid user id should parse"),
         AccessToken::parse("stored-access-token").expect("valid token should parse"),
+        None,
         GuestPassword::new("stored-password"),
         created_at(),
     );

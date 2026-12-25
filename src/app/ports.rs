@@ -9,7 +9,9 @@ use rand::RngCore;
 use crate::domain::call::RoomCallState;
 use crate::domain::error::DomainError;
 use crate::domain::guest::{Guest, GuestId, GuestPassword};
-use crate::domain::ids::{AccessToken, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId};
+use crate::domain::ids::{
+    AccessToken, DeviceId, GuestLocalpart, LinkToken, MatrixUserId, RoomId, SessionId,
+};
 use crate::domain::link::{Link, LinkId};
 
 /// Wall-clock abstraction used by use cases.
@@ -134,6 +136,24 @@ pub trait GuestRepository: Send + Sync {
     async fn mark_swept(&self, guest: &GuestId) -> Result<(), RepoError>;
 }
 
+/// Result of a homeserver login for a guest user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestLogin {
+    /// Access token issued for the guest session.
+    pub token: AccessToken,
+    /// Homeserver device bound to `token`.
+    pub device_id: DeviceId,
+}
+
+/// Resolved identity of an access token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Whoami {
+    /// User owning the token.
+    pub user: MatrixUserId,
+    /// Device bound to the token, when the homeserver reports one.
+    pub device_id: Option<DeviceId>,
+}
+
 /// Errors produced by homeserver adapters.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HomeserverError {
@@ -181,8 +201,8 @@ pub trait HomeserverPort: Send + Sync {
         user: &MatrixUserId,
         min_pl: i64,
     ) -> Result<(), HomeserverError>;
-    /// Logs in as the guest user and returns its access token.
-    async fn login(&self, user: &MatrixUserId) -> Result<AccessToken, HomeserverError>;
+    /// Logs in as the guest user and returns its access token and device.
+    async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError>;
     /// Deactivates a guest account using its own token and password.
     async fn deactivate(
         &self,
@@ -190,8 +210,8 @@ pub trait HomeserverPort: Send + Sync {
         token: &AccessToken,
         password: &GuestPassword,
     ) -> Result<(), HomeserverError>;
-    /// Resolves an access token to its user.
-    async fn whoami(&self, token: &AccessToken) -> Result<MatrixUserId, HomeserverError>;
+    /// Resolves an access token to its user and device.
+    async fn whoami(&self, token: &AccessToken) -> Result<Whoami, HomeserverError>;
     /// Sends a plain text message to the room as the bot.
     async fn send_text(&self, room: &RoomId, body: &str) -> Result<(), HomeserverError>;
 }

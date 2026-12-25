@@ -115,6 +115,7 @@ mod tests {
             SessionId::parse(raw_session).expect("valid session id should parse"),
             MatrixUserId::parse(raw_user).expect("valid user id should parse"),
             AccessToken::parse(raw_token).expect("valid access token should parse"),
+            None,
             GuestPassword::new(raw_password),
             at,
         )
