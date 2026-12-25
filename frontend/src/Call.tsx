@@ -16,7 +16,6 @@ import {
   configurationForIntent,
   UserIntent,
   type ConfigOptions,
-  type DeviceMuteState,
   type ElementCallConfiguration,
   type ElementCallHandle,
   type ElementCallHostBridge,
@@ -30,11 +29,10 @@ import type { JoinResponse } from './join';
 
 const CALL_INTENT = UserIntent.JoinExistingCall;
 
-// Waiting for the host's "Join call" button instead of showing Element Call's
-// own lobby keeps the guest UI in control of when media capture starts.
-// Preloading would call getUserMedia at mount without a user gesture; Chrome
-// and Safari reject that with NotFoundError, blocking the guest from joining.
-// Media capture must happen on the Join click instead, and preload would also
+// Media capture is triggered by the entry form's Join click, which mounts this
+// component and immediately joins the call. Preloading would call
+// getUserMedia at mount without a user gesture; Chrome and Safari reject that
+// with NotFoundError, blocking the guest from joining, and preload would also
 // prevent mic-less guests from joining just to listen.
 const CALL_CONFIG: ElementCallConfiguration = {
   ...configurationForIntent(CALL_INTENT),
@@ -64,12 +62,10 @@ export default function Call({ client, join }: CallProps) {
   const config = useMemo(() => elementCallConfig(join), [join]);
   const [ready, setReady] = useState(false);
   const [initFailed, setInitFailed] = useState(false);
-  const [joined, setJoined] = useState(false);
-  const [audioMuted, setAudioMuted] = useState(true);
   const [left, setLeft] = useState(false);
-  const [pendingAction, setPendingAction] = useState<'join' | 'hang-up' | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const handleRef = useRef<ElementCallHandle>(null);
+  const [joinFailed, setJoinFailed] = useState(false);
+  const [handle, setHandle] = useState<ElementCallHandle | null>(null);
+  const joinStartedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,15 +88,6 @@ export default function Call({ client, join }: CallProps) {
 
   const hostBridge = useMemo<ElementCallHostBridge>(
     () => ({
-      notifyJoined: async () => {
-        setJoined(true);
-      },
-      notifyHungUp: async () => {
-        setJoined(false);
-      },
-      notifyDeviceMute: async (state: DeviceMuteState) => {
-        setAudioMuted(!state.audio_enabled);
-      },
       close: async () => {
         setLeft(true);
       },
@@ -108,52 +95,15 @@ export default function Call({ client, join }: CallProps) {
     [],
   );
 
-  async function handleJoin(): Promise<void> {
-    const handle = handleRef.current;
-    if (handle === null || pendingAction !== null) {
+  useEffect(() => {
+    if (!ready || room === null || handle === null || joinStartedRef.current) {
       return;
     }
-    setPendingAction('join');
-    setActionError(null);
-    try {
-      await handle.join({ audioInput: null, videoInput: null });
-      setJoined(true);
-    } catch {
-      setActionError('Could not join the call.');
-    } finally {
-      setPendingAction(null);
-    }
-  }
-
-  async function handleHangUp(): Promise<void> {
-    const handle = handleRef.current;
-    if (handle === null || pendingAction !== null) {
-      return;
-    }
-    setPendingAction('hang-up');
-    setActionError(null);
-    try {
-      await handle.hangUp();
-    } catch {
-      setActionError('Could not leave the call.');
-    } finally {
-      setPendingAction(null);
-    }
-  }
-
-  async function handleToggleMute(): Promise<void> {
-    const handle = handleRef.current;
-    if (handle === null) {
-      return;
-    }
-    setActionError(null);
-    try {
-      const state = await handle.setDeviceMute({ audio_enabled: audioMuted });
-      setAudioMuted(!state.audio_enabled);
-    } catch {
-      setActionError('Could not change the microphone.');
-    }
-  }
+    joinStartedRef.current = true;
+    void handle.join({ audioInput: null, videoInput: null }).catch(() => {
+      setJoinFailed(true);
+    });
+  }, [ready, room, handle]);
 
   if (initFailed) {
     return (
@@ -181,37 +131,11 @@ export default function Call({ client, join }: CallProps) {
 
   return (
     <section className="call" data-testid="call-panel">
-      <div className="call-controls">
-        <button
-          type="button"
-          onClick={() => void handleJoin()}
-          disabled={joined || pendingAction !== null}
-          data-testid="join-call-button"
-        >
-          Join call
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleHangUp()}
-          disabled={!joined || pendingAction !== null}
-          data-testid="leave-call-button"
-        >
-          Leave call
-        </button>
-        <button
-          type="button"
-          onClick={() => void handleToggleMute()}
-          disabled={!joined}
-          data-testid="mute-call-button"
-        >
-          {audioMuted ? 'Unmute' : 'Mute'}
-        </button>
-      </div>
-      {actionError === null ? null : <p role="alert">{actionError}</p>}
+      {joinFailed ? <p role="alert">Could not join the call.</p> : null}
       <div className="call-stage">
         <CallErrorBoundary>
           <ElementCall
-            ref={handleRef}
+            ref={setHandle}
             client={client}
             room={room}
             intent={CALL_INTENT}

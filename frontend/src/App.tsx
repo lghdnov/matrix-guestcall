@@ -9,6 +9,7 @@ import { logger } from 'matrix-js-sdk/lib/logger';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
 import { bootstrapGuestClient } from './clientStart';
+import { EntryForm } from './EntryForm';
 import { appErrorMessage, EVICTION_MESSAGE } from './errorMessages';
 import { attachEvictionTriggers, shouldEvictOnSyncError } from './eviction';
 import type { JoinErrorCode, JoinResponse } from './join';
@@ -26,6 +27,7 @@ function toJoinErrorCode(error: unknown): JoinErrorCode {
 export function App() {
   const state = useAppState();
   const [client, setClient] = useState<MatrixClient | null>(null);
+  const [enteredClient, setEnteredClient] = useState<MatrixClient | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -226,9 +228,17 @@ export function App() {
   return (
     <main>
       {state.sync === 'synced' && client !== null ? (
-        <Suspense fallback={<p role="status">Loading the call…</p>}>
-          <Call client={client} join={state.join} />
-        </Suspense>
+        enteredClient === client ? (
+          <Suspense fallback={<p role="status">Loading the call…</p>}>
+            <Call client={client} join={state.join} />
+          </Suspense>
+        ) : (
+          <EntryForm
+            client={client}
+            join={state.join}
+            onJoin={() => setEnteredClient(client)}
+          />
+        )
       ) : (
         <p role="status">Connecting to the call…</p>
       )}
