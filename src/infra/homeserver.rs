@@ -149,6 +149,38 @@ impl TuwunelHomeserver {
         let body = self.request_as_bot(Method::GET, &path, &[], None).await?;
         parse_json(&body, "power levels")
     }
+
+    async fn appservice_login(
+        &self,
+        user: &MatrixUserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<GuestLogin, HomeserverError> {
+        let mut body = json!({
+            "type": APPLICATION_SERVICE_LOGIN_TYPE,
+            "identifier": {
+                "type": "m.id.user",
+                "user": user.as_str(),
+            },
+        });
+        if let Some(device_id) = device_id {
+            body["device_id"] = json!(device_id.as_str());
+        }
+        let response = self
+            .request_as_bot(Method::POST, "/login", &[], Some(&body))
+            .await?;
+        let parsed = parse_json(&response, "login")?;
+        let token = required_str(&parsed, "access_token", "login")?;
+        let token = AccessToken::parse(token).map_err(|_| {
+            HomeserverError::Transport(
+                "login response contained an invalid access token".to_owned(),
+            )
+        })?;
+        let device = required_str(&parsed, "device_id", "login")?;
+        let device_id = DeviceId::parse(device).map_err(|_| {
+            HomeserverError::Transport("login response contained an invalid device_id".to_owned())
+        })?;
+        Ok(GuestLogin { token, device_id })
+    }
 }
 
 #[async_trait]
@@ -295,28 +327,15 @@ impl HomeserverPort for TuwunelHomeserver {
     }
 
     async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError> {
-        let body = json!({
-            "type": APPLICATION_SERVICE_LOGIN_TYPE,
-            "identifier": {
-                "type": "m.id.user",
-                "user": user.as_str(),
-            },
-        });
-        let response = self
-            .request_as_bot(Method::POST, "/login", &[], Some(&body))
-            .await?;
-        let parsed = parse_json(&response, "login")?;
-        let token = required_str(&parsed, "access_token", "login")?;
-        let token = AccessToken::parse(token).map_err(|_| {
-            HomeserverError::Transport(
-                "login response contained an invalid access token".to_owned(),
-            )
-        })?;
-        let device = required_str(&parsed, "device_id", "login")?;
-        let device_id = DeviceId::parse(device).map_err(|_| {
-            HomeserverError::Transport("login response contained an invalid device_id".to_owned())
-        })?;
-        Ok(GuestLogin { token, device_id })
+        self.appservice_login(user, None).await
+    }
+
+    async fn login_with_device(
+        &self,
+        user: &MatrixUserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<GuestLogin, HomeserverError> {
+        self.appservice_login(user, device_id).await
     }
 
     async fn deactivate(
@@ -624,6 +643,44 @@ mod tests {
 
         assert_eq!(login.token.as_str(), "guest-access-token");
         assert_eq!(login.device_id.as_str(), "GUESTDEVICE");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn should_reuse_requested_device_id_when_logging_in_as_bot() {
+        let server = MockServer::start().await;
+        let bot = MatrixUserId::parse("@guestcall:example.com").expect("valid bot user");
+        let device = DeviceId::parse("BOTDEVICE").expect("valid device id");
+
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/login"))
+            .and(bearer_token(AS_TOKEN))
+            .and(body_json(json!({
+                "type": "m.login.application_service",
+                "identifier": {
+                    "type": "m.id.user",
+                    "user": "@guestcall:example.com",
+                },
+                "device_id": "BOTDEVICE",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id": "@guestcall:example.com",
+                "access_token": "bot-access-token",
+                "home_server": "example.com",
+                "device_id": "BOTDEVICE",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hs = homeserver(&server);
+        let login = hs
+            .login_with_device(&bot, Some(&device))
+            .await
+            .expect("bot login should succeed");
+
+        assert_eq!(login.token.as_str(), "bot-access-token");
+        assert_eq!(login.device_id.as_str(), "BOTDEVICE");
         server.verify().await;
     }
 

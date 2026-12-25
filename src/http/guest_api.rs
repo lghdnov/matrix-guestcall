@@ -242,8 +242,8 @@ mod tests {
     use crate::app::ports::{GuestRepository, HomeserverError, LinkRepository, TokenGenerator};
     use crate::app::revoke_link::RevokeLink;
     use crate::app::testing::{
-        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryGuests, InMemoryLinks,
-        Operation,
+        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryCommandEvents, InMemoryGuests,
+        InMemoryLinks, Operation,
     };
     use crate::config::Config;
     use crate::domain::call::RoomCallState;
@@ -288,6 +288,7 @@ mod tests {
             static_dir: PathBuf::from("unused-static"),
             join_rate_limit,
             sweep_interval: Duration::from_secs(60),
+            bot_sync: true,
         }
     }
 
@@ -355,6 +356,7 @@ mod tests {
                 revoke_link,
                 homeserver: homeserver.clone(),
                 pool,
+                command_events: Arc::new(InMemoryCommandEvents::new()),
                 bot_user: MatrixUserId::parse("@guestcall:example.com")
                     .expect("valid bot user should parse"),
                 join_guest,

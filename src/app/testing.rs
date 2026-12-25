@@ -22,8 +22,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::Mutex;
 
 use crate::app::ports::{
-    Clock, GuestLogin, GuestRepository, HomeserverError, HomeserverPort, LinkRepository, RepoError,
-    TokenGenerator, Whoami,
+    Clock, CommandEvents, GuestLogin, GuestRepository, HomeserverError, HomeserverPort,
+    LinkRepository, RepoError, TokenGenerator, Whoami,
 };
 use crate::domain::call::{Membership, RoomCallState};
 use crate::domain::guest::{Guest, GuestId, GuestPassword};
@@ -916,6 +916,31 @@ impl GuestRepository for FailingMarkSwept {
             return Err(self.error.clone());
         }
         self.inner.mark_swept(guest).await
+    }
+}
+
+/// In-memory [`CommandEvents`] deduplication store for tests.
+#[derive(Default)]
+pub struct InMemoryCommandEvents {
+    seen: Mutex<HashSet<String>>,
+}
+
+impl InMemoryCommandEvents {
+    /// Creates an empty command-events store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether `event_id` has already been marked seen.
+    pub async fn is_seen(&self, event_id: &str) -> bool {
+        self.seen.lock().await.contains(event_id)
+    }
+}
+
+#[async_trait]
+impl CommandEvents for InMemoryCommandEvents {
+    async fn mark_command_seen(&self, event_id: &str) -> Result<bool, RepoError> {
+        Ok(self.seen.lock().await.insert(event_id.to_owned()))
     }
 }
 

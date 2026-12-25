@@ -117,6 +117,17 @@ pub trait LinkRepository: Send + Sync {
     ) -> Result<Vec<(Link, Vec<Guest>)>, RepoError>;
 }
 
+/// Deduplication store for room command events shared by every ingestion path
+/// (appservice transactions and the bot sync loop).
+#[async_trait]
+pub trait CommandEvents: Send + Sync {
+    /// Records `event_id` as processed.
+    ///
+    /// Returns `Ok(true)` on the first sighting and `Ok(false)` when the event
+    /// had already been recorded.
+    async fn mark_command_seen(&self, event_id: &str) -> Result<bool, RepoError>;
+}
+
 /// Persistence port for guests.
 #[async_trait]
 pub trait GuestRepository: Send + Sync {
@@ -209,6 +220,16 @@ pub trait HomeserverPort: Send + Sync {
     ) -> Result<(), HomeserverError>;
     /// Logs in as the guest user and returns its access token and device.
     async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError>;
+    /// Logs in as `user`, reusing `device_id` when the homeserver supports it
+    /// so the caller keeps a stable device identity across restarts.
+    async fn login_with_device(
+        &self,
+        user: &MatrixUserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<GuestLogin, HomeserverError> {
+        let _ = device_id;
+        self.login(user).await
+    }
     /// Deactivates a guest account using its own token and password.
     async fn deactivate(
         &self,

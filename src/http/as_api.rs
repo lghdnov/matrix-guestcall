@@ -27,7 +27,7 @@ use url::form_urlencoded;
 
 use crate::app::create_link::{CreateLink, CreateLinkError, CreateLinkRequest};
 use crate::app::join_guest::JoinGuest;
-use crate::app::ports::{HomeserverPort, TokenGenerator};
+use crate::app::ports::{CommandEvents, HomeserverPort, TokenGenerator};
 use crate::app::revoke_link::{RevokeError, RevokeLink};
 use crate::config::Config;
 use crate::domain::ids::{MatrixUserId, RoomId};
@@ -39,7 +39,7 @@ const TRANSACTIONS_ROUTE: &str = "/_matrix/app/v1/transactions/{txn_id}";
 const USERS_ROUTE: &str = "/_matrix/app/v1/users/{user_id}";
 const ROOMS_ROUTE: &str = "/_matrix/app/v1/rooms/{room_id}";
 /// Generic room reply for internal failures; details stay in logs.
-const INTERNAL_ERROR_REPLY: &str = "Internal error, please check the service logs.";
+pub(crate) const INTERNAL_ERROR_REPLY: &str = "Internal error, please check the service logs.";
 /// Request body cap for appservice transactions. Homeserver transaction
 /// batches can grow well past axum's 2 MiB default (long-lived rooms queue
 /// events while the appservice is unreachable), so the limit is raised to
@@ -59,6 +59,8 @@ pub struct AppState {
     pub homeserver: Arc<dyn HomeserverPort>,
     /// SQLite pool used for transaction deduplication.
     pub pool: SqlitePool,
+    /// Shared deduplication store for executed room commands.
+    pub command_events: Arc<dyn CommandEvents>,
     /// Bot's own Matrix user id, used to ignore its echoed messages.
     pub bot_user: MatrixUserId,
     /// Guest join use case backing the browser API.
@@ -180,10 +182,35 @@ async fn process_event(state: &AppState, event: &Value) {
     if sender == state.bot_user || sender.is_guest_namespace() {
         return;
     }
+    let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
+        tracing::warn!(room = %room.as_str(), "ignoring command event without event_id");
+        return;
+    };
+    match state.command_events.mark_command_seen(event_id).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                event_id = %event_id,
+                room = %room.as_str(),
+                "failed to record command event; skipping"
+            );
+            return;
+        }
+    }
 
-    match command {
-        Command::Create => handle_create(state, &room, &sender).await,
-        Command::Revoke => handle_revoke(state, &room).await,
+    let reply = run_room_command(
+        &state.create_link,
+        &state.revoke_link,
+        state.cfg.public_url.as_str(),
+        &room,
+        &sender,
+        command,
+    )
+    .await;
+    if let Some(reply) = reply {
+        send_reply(state, &room, &reply).await;
     }
 }
 
@@ -242,43 +269,63 @@ async fn handle_membership_event(state: &AppState, event: &Value) {
     }
 }
 
-async fn handle_create(state: &AppState, room: &RoomId, sender: &MatrixUserId) {
+/// Executes a parsed room command and returns the reply body, if any.
+///
+/// Shared by the appservice transaction path and the E2EE bot sync path so
+/// both produce byte-identical replies. `SenderIsGuest` yields `None`: guest
+/// commands are suppressed silently without a room reply.
+pub(crate) async fn run_room_command(
+    create_link: &CreateLink,
+    revoke_link: &RevokeLink,
+    public_url: &str,
+    room: &RoomId,
+    sender: &MatrixUserId,
+    command: Command,
+) -> Option<String> {
+    match command {
+        Command::Create => run_create(create_link, public_url, room, sender).await,
+        Command::Revoke => run_revoke(revoke_link, room).await,
+    }
+}
+
+async fn run_create(
+    create_link: &CreateLink,
+    public_url: &str,
+    room: &RoomId,
+    sender: &MatrixUserId,
+) -> Option<String> {
     let request = CreateLinkRequest {
         room: room.clone(),
         sender: sender.clone(),
     };
-    match state.create_link.execute(request).await {
+    match create_link.execute(request).await {
         Ok(outcome) => {
-            let base = state.cfg.public_url.as_str().trim_end_matches('/');
-            let reply = format!("Guest link: {base}/g/{}", outcome.link.token.as_str());
-            send_reply(state, room, &reply).await;
+            let base = public_url.trim_end_matches('/');
+            Some(format!(
+                "Guest link: {base}/g/{}",
+                outcome.link.token.as_str()
+            ))
         }
-        Err(CreateLinkError::SenderIsGuest) => {
-            // Guest commands are suppressed silently: no room reply.
-        }
+        Err(CreateLinkError::SenderIsGuest) => None,
         Err(
             error @ (CreateLinkError::SenderBelowMinPowerLevel { .. }
             | CreateLinkError::BotCannotInvite
             | CreateLinkError::BotCannotConfigureRoom { .. }),
-        ) => {
-            send_reply(state, room, &error.to_string()).await;
-        }
+        ) => Some(error.to_string()),
         Err(error @ (CreateLinkError::Repo(_) | CreateLinkError::Homeserver(_))) => {
             tracing::warn!(%error, room = %room.as_str(), "create link command failed");
-            send_reply(state, room, INTERNAL_ERROR_REPLY).await;
+            Some(INTERNAL_ERROR_REPLY.to_owned())
         }
     }
 }
 
-async fn handle_revoke(state: &AppState, room: &RoomId) {
-    match state.revoke_link.execute(room).await {
-        Ok(()) => send_reply(state, room, "Link revoked").await,
-        Err(RevokeError::NoActiveLink) => {
-            send_reply(state, room, "No active guest link in this room").await;
-        }
+async fn run_revoke(revoke_link: &RevokeLink, room: &RoomId) -> Option<String> {
+    match revoke_link.execute(room).await {
+        Ok(()) => Some("Link revoked".to_owned()),
+        Err(RevokeError::NoActiveLink) => Some("No active guest link in this room".to_owned()),
         Err(error @ RevokeError::Repo(_)) => {
             tracing::warn!(%error, room = %room.as_str(), "revoke link command failed");
-            send_reply(state, room, INTERNAL_ERROR_REPLY).await;
+            Some(INTERNAL_ERROR_REPLY.to_owned())
         }
     }
 }
@@ -334,6 +381,7 @@ fn unauthorized() -> Response {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -355,9 +403,11 @@ mod tests {
     use crate::app::ports::{HomeserverError, LinkRepository, RepoError, TokenGenerator};
     use crate::app::revoke_link::RevokeLink;
     use crate::app::testing::{
-        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryGuests, InMemoryLinks,
-        Operation,
+        Call, FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryCommandEvents, InMemoryGuests,
+        InMemoryLinks, Operation,
     };
+    use crate::bot::client::BotError;
+    use crate::bot::client::{BotDeps, BotSession, IncomingMessage, handle_message};
     use crate::config::Config;
     use crate::domain::guest::Guest;
     use crate::domain::ids::{LinkToken, MatrixUserId, RoomId};
@@ -397,6 +447,7 @@ mod tests {
             static_dir: PathBuf::from("unused-static"),
             join_rate_limit: 10,
             sweep_interval: Duration::from_secs(60),
+            bot_sync: true,
         }
     }
 
@@ -421,6 +472,8 @@ mod tests {
         router: Router,
         homeserver: Arc<FakeHomeserver>,
         links: Arc<InMemoryLinks>,
+        guests: Arc<InMemoryGuests>,
+        command_events: Arc<InMemoryCommandEvents>,
         pool: SqlitePool,
         _dir: TempDir,
     }
@@ -430,6 +483,7 @@ mod tests {
             let homeserver = Arc::new(FakeHomeserver::new());
             let links = Arc::new(InMemoryLinks::new());
             let guests = Arc::new(InMemoryGuests::new());
+            let command_events = Arc::new(InMemoryCommandEvents::new());
             let tokens: Arc<dyn TokenGenerator> = Arc::new(FakeTokenGenerator::new());
             let create_link = Arc::new(CreateLink::new(
                 homeserver.clone(),
@@ -458,6 +512,7 @@ mod tests {
                 revoke_link,
                 homeserver: homeserver.clone(),
                 pool: pool.clone(),
+                command_events: command_events.clone(),
                 bot_user: user(BOT),
                 join_guest,
                 tokens,
@@ -466,15 +521,84 @@ mod tests {
                 router,
                 homeserver,
                 links,
+                guests,
+                command_events,
                 pool,
                 _dir: dir,
             }
         }
+
+        fn bot_deps(&self) -> BotDeps {
+            self.bot_deps_with_session().0
+        }
+
+        fn bot_deps_with_session(&self) -> (BotDeps, Arc<RecordingSession>) {
+            let tokens: Arc<dyn TokenGenerator> = Arc::new(FakeTokenGenerator::new());
+            let create_link = Arc::new(CreateLink::new(
+                self.homeserver.clone(),
+                self.links.clone(),
+                Arc::new(FakeClock::new(created_at())),
+                tokens.clone(),
+                link_policy(),
+            ));
+            let revoke_link = Arc::new(RevokeLink::new(
+                self.homeserver.clone(),
+                self.links.clone(),
+                self.guests.clone(),
+            ));
+            let session = Arc::new(RecordingSession::default());
+            let deps = BotDeps {
+                public_url: "https://guest.example.com/".to_owned(),
+                bot_user: user(BOT),
+                homeserver: self.homeserver.clone(),
+                create_link,
+                revoke_link,
+                command_events: self.command_events.clone(),
+                session: session.clone(),
+            };
+            (deps, session)
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSession {
+        sent: tokio::sync::Mutex<Vec<(RoomId, String)>>,
+    }
+
+    impl RecordingSession {
+        async fn snapshot(&self) -> Vec<(RoomId, String)> {
+            self.sent.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl BotSession for RecordingSession {
+        async fn send_encrypted(&self, room: &RoomId, body: &str) -> Result<(), BotError> {
+            self.sent.lock().await.push((room.clone(), body.to_owned()));
+            Ok(())
+        }
+    }
+
+    static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn next_event_id() -> String {
+        format!("$event-{}", NEXT_EVENT_ID.fetch_add(1, Ordering::SeqCst))
     }
 
     fn message_event(room_id: &str, sender: &str, msgtype: &str, body: &str) -> Value {
+        message_event_with_id(&next_event_id(), room_id, sender, msgtype, body)
+    }
+
+    fn message_event_with_id(
+        event_id: &str,
+        room_id: &str,
+        sender: &str,
+        msgtype: &str,
+        body: &str,
+    ) -> Value {
         json!({
             "type": "m.room.message",
+            "event_id": event_id,
             "room_id": room_id,
             "sender": sender,
             "content": {"msgtype": msgtype, "body": body},
@@ -1081,6 +1205,7 @@ mod tests {
             revoke_link,
             homeserver: homeserver.clone(),
             pool,
+            command_events: Arc::new(InMemoryCommandEvents::new()),
             bot_user: user(BOT),
             join_guest,
             tokens,
@@ -1399,5 +1524,169 @@ mod tests {
 
         // Assert
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn should_ignore_duplicate_command_event_across_transactions() {
+        // Arrange
+        let fx = Fixture::new().await;
+        let payload = txn(vec![message_event_with_id(
+            "$dup-command-event",
+            ROOM,
+            ALICE,
+            "m.text",
+            "!guestcall create",
+        )]);
+
+        // Act
+        let (first_status, _) = send(&fx.router, put_txn("txn-dup-a", &payload)).await;
+        let (second_status, _) = send(&fx.router, put_txn("txn-dup-b", &payload)).await;
+
+        // Assert
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(second_status, StatusCode::OK);
+        let calls = fx.homeserver.calls().await;
+        let texts = sent_texts(&calls);
+        assert_eq!(
+            texts.len(),
+            1,
+            "same event id delivered in a new txn must execute once: {calls:?}"
+        );
+        assert_eq!(
+            texts[0].1,
+            "Guest link: https://guest.example.com/g/link000000000000000001"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_execute_command_once_when_delivered_twice_across_as_and_bot_paths() {
+        // Arrange: transaction path first, then the same event via the bot path.
+        let fx = Fixture::new().await;
+        let event_id = "$shared-event";
+        let payload = txn(vec![message_event_with_id(
+            event_id,
+            ROOM,
+            ALICE,
+            "m.text",
+            "!guestcall create",
+        )]);
+        let deps = fx.bot_deps();
+
+        // Act
+        let (as_status, _) = send(&fx.router, put_txn("txn-shared", &payload)).await;
+        handle_message(
+            &deps,
+            IncomingMessage {
+                event_id,
+                room_id: ROOM,
+                sender: ALICE,
+                body: "!guestcall create",
+                encrypted_room: true,
+            },
+        )
+        .await;
+
+        // Assert
+        assert_eq!(as_status, StatusCode::OK);
+        let calls = fx.homeserver.calls().await;
+        let texts = sent_texts(&calls);
+        assert_eq!(
+            texts.len(),
+            1,
+            "event delivered through both paths must execute once: {calls:?}"
+        );
+        assert!(fx.command_events.is_seen(event_id).await);
+        assert!(
+            fx.links
+                .find_active_by_room(&room())
+                .await
+                .expect("lookup should succeed")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_execute_command_once_when_bot_sees_event_before_as_transaction() {
+        // Arrange: bot path first, then the same event via the transaction path.
+        let fx = Fixture::new().await;
+        let event_id = "$shared-event-bot-first";
+        let deps = fx.bot_deps();
+        let payload = txn(vec![message_event_with_id(
+            event_id,
+            ROOM,
+            ALICE,
+            "m.text",
+            "!guestcall create",
+        )]);
+
+        // Act
+        handle_message(
+            &deps,
+            IncomingMessage {
+                event_id,
+                room_id: ROOM,
+                sender: ALICE,
+                body: "!guestcall create",
+                encrypted_room: false,
+            },
+        )
+        .await;
+        let (as_status, _) = send(&fx.router, put_txn("txn-shared-b", &payload)).await;
+
+        // Assert
+        assert_eq!(as_status, StatusCode::OK);
+        let calls = fx.homeserver.calls().await;
+        let texts = sent_texts(&calls);
+        assert_eq!(
+            texts.len(),
+            1,
+            "event delivered through both paths must execute once: {calls:?}"
+        );
+        assert_eq!(
+            texts[0].1,
+            "Guest link: https://guest.example.com/g/link000000000000000001"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_produce_identical_create_reply_in_as_and_bot_paths() {
+        // Arrange
+        let as_fx = Fixture::new().await;
+        let bot_fx = Fixture::new().await;
+        let as_payload = txn(vec![message_event_with_id(
+            "$as-reply-event",
+            ROOM,
+            ALICE,
+            "m.text",
+            "!guestcall create",
+        )]);
+        let (bot_deps, bot_session) = bot_fx.bot_deps_with_session();
+
+        // Act
+        send(&as_fx.router, put_txn("txn-reply", &as_payload)).await;
+        handle_message(
+            &bot_deps,
+            IncomingMessage {
+                event_id: "$bot-reply-event",
+                room_id: ROOM,
+                sender: ALICE,
+                body: "!guestcall create",
+                encrypted_room: true,
+            },
+        )
+        .await;
+
+        // Assert
+        let as_texts = sent_texts(&as_fx.homeserver.calls().await);
+        let expected = vec![(
+            room(),
+            "Guest link: https://guest.example.com/g/link000000000000000001".to_owned(),
+        )];
+        assert_eq!(as_texts, expected);
+        assert_eq!(bot_session.snapshot().await, expected);
+        assert!(
+            sent_texts(&bot_fx.homeserver.calls().await).is_empty(),
+            "encrypted room reply must not fall back to the plaintext port"
+        );
     }
 }

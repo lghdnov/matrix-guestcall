@@ -15,7 +15,9 @@ use guestcall::app::ports::{
     Clock, GuestRepository, HomeserverPort, LinkRepository, TokenGenerator,
 };
 use guestcall::app::revoke_link::RevokeLink;
-use guestcall::app::testing::{FakeClock, FakeHomeserver, FakeTokenGenerator};
+use guestcall::app::testing::{
+    FakeClock, FakeHomeserver, FakeTokenGenerator, InMemoryCommandEvents,
+};
 use guestcall::config::Config;
 use guestcall::domain::guest::{Guest, GuestPassword};
 use guestcall::domain::ids::{AccessToken, LinkToken, MatrixUserId, RoomId, SessionId};
@@ -98,6 +100,7 @@ impl Fixture {
             static_dir,
             join_rate_limit: 10,
             sweep_interval: Duration::from_secs(60),
+            bot_sync: true,
         };
         let create_link = Arc::new(CreateLink::new(
             homeserver_port.clone(),
@@ -129,6 +132,7 @@ impl Fixture {
             revoke_link,
             homeserver: homeserver_port,
             pool: pool.clone(),
+            command_events: Arc::new(InMemoryCommandEvents::new()),
             bot_user: MatrixUserId::parse("@guestcall:example.com")
                 .expect("valid bot user should parse"),
             join_guest,

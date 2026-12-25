@@ -1,5 +1,7 @@
 //! Guestcall appservice binary: loads configuration, composes adapters and
-//! use cases, starts the expiry sweep worker and serves the HTTP router.
+//! use cases, starts the expiry sweep worker, the E2EE bot sync loop and
+//! serves the HTTP router.
+#![recursion_limit = "512"]
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -12,21 +14,24 @@ use guestcall::app::create_link::{CreateLink, LinkPolicy};
 use guestcall::app::deactivate_expired::DeactivateExpired;
 use guestcall::app::join_guest::JoinGuest;
 use guestcall::app::ports::{
-    Clock, GuestRepository, HomeserverPort, LinkRepository, RandomTokenGenerator, TokenGenerator,
+    Clock, CommandEvents, GuestRepository, HomeserverPort, LinkRepository, RandomTokenGenerator,
+    TokenGenerator,
 };
 use guestcall::app::revoke_link::RevokeLink;
+use guestcall::bot::{BOT_LOCALPART, BotClient, BotError};
 use guestcall::config::Config;
 use guestcall::domain::error::DomainError;
 use guestcall::domain::ids::MatrixUserId;
 use guestcall::http::{AppState, app_router};
 use guestcall::infra::homeserver::{DEFAULT_HTTP_TIMEOUT, TuwunelHomeserver};
-use guestcall::infra::sqlite::{SqliteGuests, SqliteInitError, SqliteLinks, connect};
+use guestcall::infra::sqlite::{
+    SqliteCommandEvents, SqliteGuests, SqliteInitError, SqliteLinks, connect,
+};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
-
-const BOT_LOCALPART: &str = "guestcall";
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -34,6 +39,8 @@ enum StartupError {
     Sqlite(#[from] SqliteInitError),
     #[error("invalid bot user id: {0}")]
     BotUser(#[from] DomainError),
+    #[error("could not start E2EE bot: {0}")]
+    Bot(#[from] BotError),
     #[error("could not build HTTP client: {0}")]
     HttpClient(#[from] reqwest::Error),
     #[error("could not bind {addr}: {source}")]
@@ -48,6 +55,8 @@ enum StartupError {
     Signal(#[source] std::io::Error),
     #[error("sweep worker exited unexpectedly")]
     SweepWorker,
+    #[error("bot worker exited unexpectedly")]
+    BotWorker,
 }
 
 struct SystemClock;
@@ -101,6 +110,7 @@ async fn run(config: Config) -> Result<(), StartupError> {
     let homeserver: Arc<dyn HomeserverPort> = Arc::new(homeserver_adapter);
     let links: Arc<dyn LinkRepository> = Arc::new(SqliteLinks::new(pool.clone()));
     let guests: Arc<dyn GuestRepository> = Arc::new(SqliteGuests::new(pool.clone()));
+    let command_events: Arc<dyn CommandEvents> = Arc::new(SqliteCommandEvents::new(pool.clone()));
     let tokens: Arc<dyn TokenGenerator> = Arc::new(RandomTokenGenerator::new());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
@@ -131,12 +141,29 @@ async fn run(config: Config) -> Result<(), StartupError> {
     ));
     let sweep = Arc::new(DeactivateExpired::new(homeserver.clone(), links, guests));
 
+    let mut bot_handle = if config.bot_sync {
+        Some(
+            BotClient::start(
+                &config,
+                homeserver.clone(),
+                create_link.clone(),
+                revoke_link.clone(),
+                pool.clone(),
+            )
+            .await?,
+        )
+    } else {
+        tracing::info!("E2EE bot sync disabled by configuration");
+        None
+    };
+
     let state = AppState {
         cfg: Arc::new(config),
         create_link,
         revoke_link,
         homeserver,
         pool,
+        command_events,
         bot_user,
         join_guest,
         tokens,
@@ -170,6 +197,13 @@ async fn run(config: Config) -> Result<(), StartupError> {
             }
             return Err(StartupError::SweepWorker);
         }
+        exited = wait_bot(&mut bot_handle) => {
+            match exited {
+                Ok(()) => tracing::error!("bot worker exited unexpectedly"),
+                Err(error) => tracing::error!(%error, "bot worker terminated unexpectedly"),
+            }
+            return Err(StartupError::BotWorker);
+        }
     };
 
     sweep_handle.abort();
@@ -178,8 +212,23 @@ async fn run(config: Config) -> Result<(), StartupError> {
         Err(error) if error.is_cancelled() => tracing::debug!("sweep worker cancelled"),
         Err(error) => tracing::error!(%error, "sweep worker join failed"),
     }
+    if let Some(handle) = bot_handle {
+        handle.abort();
+        match handle.await {
+            Ok(()) => tracing::info!("bot worker stopped"),
+            Err(error) if error.is_cancelled() => tracing::debug!("bot worker cancelled"),
+            Err(error) => tracing::error!(%error, "bot worker join failed"),
+        }
+    }
     serve_result?;
     Ok(())
+}
+
+async fn wait_bot(handle: &mut Option<JoinHandle<()>>) -> Result<(), tokio::task::JoinError> {
+    match handle {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn sweep_loop(sweep: Arc<DeactivateExpired>, interval: Duration) {

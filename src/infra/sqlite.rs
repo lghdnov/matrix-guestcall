@@ -17,7 +17,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
-use crate::app::ports::{GuestRepository, LinkRepository, RepoError};
+use crate::app::ports::{CommandEvents, GuestRepository, LinkRepository, RepoError};
 use crate::domain::guest::{Guest, GuestId, GuestPassword};
 use crate::domain::ids::{AccessToken, DeviceId, LinkToken, MatrixUserId, RoomId, SessionId};
 use crate::domain::link::{Link, LinkId, LinkStatus, LinkUsable, Reason};
@@ -73,6 +73,47 @@ pub async fn mark_txn_seen(
     .await
     .map_err(storage_error)?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Records `event_id` as a seen command event at `now`.
+///
+/// Returns `Ok(true)` when the event id was new and `Ok(false)` when it had
+/// already been recorded.
+pub async fn mark_command_seen(
+    pool: &SqlitePool,
+    event_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, RepoError> {
+    let result = sqlx::query(
+        "INSERT INTO command_events (event_id, seen_at) VALUES (?, ?) \
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(format_timestamp(now))
+    .execute(pool)
+    .await
+    .map_err(storage_error)?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// SQLite adapter for [`CommandEvents`].
+#[derive(Debug, Clone)]
+pub struct SqliteCommandEvents {
+    pool: SqlitePool,
+}
+
+impl SqliteCommandEvents {
+    /// Creates the adapter over a shared connection pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandEvents for SqliteCommandEvents {
+    async fn mark_command_seen(&self, event_id: &str) -> Result<bool, RepoError> {
+        mark_command_seen(&self.pool, event_id, Utc::now()).await
+    }
 }
 
 /// SQLite adapter for [`LinkRepository`].
@@ -1099,6 +1140,83 @@ mod tests {
             .await
             .expect("seen_at should be readable");
         assert!(DateTime::parse_from_rfc3339(&seen_at).is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_dedup_command_events_through_free_fn_and_adapter() {
+        // Arrange
+        let db = test_db().await;
+        let events = SqliteCommandEvents::new(db.pool.clone());
+        let now = created_at();
+
+        // Act
+        let first = mark_command_seen(&db.pool, "$event-1", now)
+            .await
+            .expect("insert should succeed");
+        let second = mark_command_seen(&db.pool, "$event-1", now)
+            .await
+            .expect("repeat insert should succeed");
+        let third = events
+            .mark_command_seen("$event-2")
+            .await
+            .expect("adapter insert should succeed");
+        let fourth = events
+            .mark_command_seen("$event-2")
+            .await
+            .expect("adapter repeat insert should succeed");
+
+        // Assert
+        assert!(first);
+        assert!(!second);
+        assert!(third);
+        assert!(!fourth);
+        let seen_at: String =
+            sqlx::query_scalar("SELECT seen_at FROM command_events WHERE event_id = ?")
+                .bind("$event-2")
+                .fetch_one(&db.pool)
+                .await
+                .expect("seen_at should be readable");
+        assert!(DateTime::parse_from_rfc3339(&seen_at).is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_apply_command_events_migration_to_existing_database() {
+        // Arrange: a database at the schema before 0003
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let url = format!("sqlite://{}", dir.path().join("legacy.db").display());
+        let options = SqliteConnectOptions::from_str(&url)
+            .expect("sqlite options should parse")
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(MAX_POOL_CONNECTIONS)
+            .connect_with(options)
+            .await
+            .expect("legacy database should connect");
+        sqlx::raw_sql(include_str!("../../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await
+            .expect("initial migration should apply");
+        sqlx::raw_sql(include_str!("../../migrations/0002_guest_device_id.sql"))
+            .execute(&pool)
+            .await
+            .expect("device_id migration should apply");
+
+        // Act
+        sqlx::raw_sql(include_str!("../../migrations/0003_command_events.sql"))
+            .execute(&pool)
+            .await
+            .expect("command_events migration should apply on existing database");
+        let first = mark_command_seen(&pool, "$event-1", created_at())
+            .await
+            .expect("insert after migration should succeed");
+        let second = mark_command_seen(&pool, "$event-1", created_at())
+            .await
+            .expect("repeat insert after migration should succeed");
+
+        // Assert
+        assert!(first);
+        assert!(!second);
+        pool.close().await;
     }
 
     #[tokio::test]

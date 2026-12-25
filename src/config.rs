@@ -61,6 +61,8 @@ pub struct Config {
     pub join_rate_limit: u32,
     /// Interval between expired-link sweeps (`GUESTCALL_SWEEP_INTERVAL`).
     pub sweep_interval: Duration,
+    /// Whether the E2EE bot sync loop starts (`GUESTCALL_BOT_SYNC`).
+    pub bot_sync: bool,
 }
 
 impl Config {
@@ -133,6 +135,15 @@ impl Config {
                 "must be greater than zero",
             ));
         }
+        let bot_sync = parse_value(
+            "GUESTCALL_BOT_SYNC",
+            value(vars, "GUESTCALL_BOT_SYNC", Some("true"))?,
+            |raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Ok(true),
+                "false" | "0" | "no" | "off" => Ok(false),
+                _ => Err("expected true or false".to_owned()),
+            },
+        )?;
 
         Ok(Self {
             bind,
@@ -149,6 +160,7 @@ impl Config {
             static_dir,
             join_rate_limit,
             sweep_interval,
+            bot_sync,
         })
     }
 }
@@ -233,7 +245,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
 
-    const ALL_VARS: [&str; 14] = [
+    const ALL_VARS: [&str; 15] = [
         "GUESTCALL_BIND",
         "GUESTCALL_PUBLIC_URL",
         "GUESTCALL_HOMESERVER_URL",
@@ -248,6 +260,7 @@ mod tests {
         "GUESTCALL_STATIC_DIR",
         "GUESTCALL_JOIN_RATE_LIMIT",
         "GUESTCALL_SWEEP_INTERVAL",
+        "GUESTCALL_BOT_SYNC",
     ];
 
     const REQUIRED_VARS: [&str; 5] = [
@@ -322,6 +335,7 @@ mod tests {
         set_env("GUESTCALL_STATIC_DIR", "/srv/frontend/dist");
         set_env("GUESTCALL_JOIN_RATE_LIMIT", "7");
         set_env("GUESTCALL_SWEEP_INTERVAL", "15s");
+        set_env("GUESTCALL_BOT_SYNC", "false");
 
         let config = Config::from_env().expect("full env should parse");
 
@@ -339,6 +353,7 @@ mod tests {
         assert_eq!(config.static_dir, PathBuf::from("/srv/frontend/dist"));
         assert_eq!(config.join_rate_limit, 7);
         assert_eq!(config.sweep_interval, Duration::from_secs(15));
+        assert!(!config.bot_sync);
     }
 
     #[test]
@@ -362,6 +377,7 @@ mod tests {
         assert_eq!(config.static_dir, PathBuf::from("./frontend/dist"));
         assert_eq!(config.join_rate_limit, 10);
         assert_eq!(config.sweep_interval, Duration::from_secs(60));
+        assert!(config.bot_sync);
     }
 
     #[test]
@@ -497,6 +513,41 @@ mod tests {
                 Err(other) => panic!("expected Invalid({duration_var}), got {other}"),
                 Ok(_) => panic!("expected Invalid({duration_var}), got Ok"),
             }
+        }
+    }
+
+    #[test]
+    fn should_parse_bot_sync_boolean_forms() {
+        let _env = lock_env();
+        for (raw, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("false", false),
+            ("FALSE", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+        ] {
+            clear_env();
+            set_required_env();
+            set_env("GUESTCALL_BOT_SYNC", raw);
+            let config = Config::from_env().expect("bot sync boolean should parse");
+            assert_eq!(config.bot_sync, expected, "raw value {raw:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_invalid_bot_sync() {
+        let _env = lock_env();
+        set_required_env();
+        set_env("GUESTCALL_BOT_SYNC", "maybe");
+        match Config::from_env() {
+            Err(ConfigError::Invalid { var, .. }) => assert_eq!(var, "GUESTCALL_BOT_SYNC"),
+            Err(other) => panic!("expected Invalid(GUESTCALL_BOT_SYNC), got {other}"),
+            Ok(_) => panic!("expected Invalid(GUESTCALL_BOT_SYNC), got Ok"),
         }
     }
 
