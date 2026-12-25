@@ -12,6 +12,7 @@ RUN pnpm build
 FROM rust:1.88-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
 COPY src ./src
 COPY migrations ./migrations
 RUN cargo build --release --locked
