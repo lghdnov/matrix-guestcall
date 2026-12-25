@@ -108,6 +108,7 @@ files in production and never commit them.
 | `GUESTCALL_STATIC_DIR` | path | no | `./frontend/dist` | Directory containing the built SPA (`index.html` plus assets). Baked as `/app/frontend/dist` in the container image. |
 | `GUESTCALL_JOIN_RATE_LIMIT` | integer ≥ 1 | no | `10` | Requests per rolling 60-second window per client IP, shared by `/api/join` and `/api/session`. |
 | `GUESTCALL_SWEEP_INTERVAL` | duration | no | `60s` | Interval between sweeps that deactivate expired links and their guests. Must be greater than zero. |
+| `GUESTCALL_BOT_SYNC` | bool | no | `true` | Whether to start the E2EE bot sync loop. |
 
 Durations use humantime syntax (`30s`, `15m`, `8h`, `1d`). `RUST_LOG` is also
 honored through `tracing_subscriber::EnvFilter` (default `info`); release builds
@@ -214,9 +215,12 @@ namespaces:
   on a private network, not directly exposed. The join rate limiter derives the
   client IP from the rightmost untrusted `X-Forwarded-For` entry.
 - **State:** SQLite stores links, guests (including their per-guest passwords
-  and access tokens), and transaction IDs. Persist the database on a volume and
-  protect it accordingly (for example `GUESTCALL_DB_PATH=/data/guestcall.db`
-  with a named volume mounted at `/data`).
+  and access tokens), and transaction IDs. The bot SDK store (`bot-sdk/` next
+  to the DB, derived from `GUESTCALL_DB_PATH`) holds the bot's Olm private keys
+  at rest on the same volume as the guest credentials, so it shares the same
+  threat model: persist the data on a volume and protect it accordingly (for
+  example `GUESTCALL_DB_PATH=/data/guestcall.db` with a named volume mounted at
+  `/data`). Passphrase-encrypting the SDK store is a possible follow-up.
 
 ## CI and container publishing
 

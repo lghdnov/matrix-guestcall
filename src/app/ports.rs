@@ -222,6 +222,10 @@ pub trait HomeserverPort: Send + Sync {
     async fn login(&self, user: &MatrixUserId) -> Result<GuestLogin, HomeserverError>;
     /// Logs in as `user`, reusing `device_id` when the homeserver supports it
     /// so the caller keeps a stable device identity across restarts.
+    ///
+    /// The default implementation ignores `device_id` and delegates to
+    /// [`HomeserverPort::login`]. Every real adapter MUST override this method
+    /// or persisted device identity will be silently lost on login.
     async fn login_with_device(
         &self,
         user: &MatrixUserId,
