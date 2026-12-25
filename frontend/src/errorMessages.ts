@@ -13,6 +13,9 @@ const ERROR_MESSAGES: Record<AppErrorCode, string> = {
   'sync-timeout': 'Something went wrong',
 };
 
+export const EVICTION_MESSAGE =
+  'Your guest session has ended (the call ended, you were removed, or the link expired). Ask the host for a new link to rejoin.';
+
 export function appErrorMessage(code: AppErrorCode): string {
   return ERROR_MESSAGES[code];
 }

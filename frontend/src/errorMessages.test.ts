@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { appErrorMessage } from './errorMessages';
+import { appErrorMessage, EVICTION_MESSAGE } from './errorMessages';
 import type { AppErrorCode } from './state';
 
 describe('appErrorMessage', () => {
@@ -23,4 +23,12 @@ describe('appErrorMessage', () => {
       expect(appErrorMessage(code)).toBe(expected);
     },
   );
+});
+
+describe('EVICTION_MESSAGE', () => {
+  it('should_explain_that_the_guest_session_ended_without_naming_a_cause', () => {
+    expect(EVICTION_MESSAGE).toBe(
+      'Your guest session has ended (the call ended, you were removed, or the link expired). Ask the host for a new link to rejoin.',
+    );
+  });
 });

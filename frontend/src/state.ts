@@ -9,7 +9,8 @@ export type SyncStatus = 'pending' | 'synced';
 export type AppState =
   | { readonly phase: 'loading' }
   | { readonly phase: 'join-error'; readonly code: AppErrorCode }
-  | { readonly phase: 'in-call'; readonly join: JoinResponse; readonly sync: SyncStatus };
+  | { readonly phase: 'in-call'; readonly join: JoinResponse; readonly sync: SyncStatus }
+  | { readonly phase: 'evicted' };
 
 type Listener = () => void;
 

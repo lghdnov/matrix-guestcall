@@ -1,9 +1,16 @@
-import { ClientEvent, SyncState, createClient, type MatrixClient } from 'matrix-js-sdk';
+import {
+  ClientEvent,
+  SyncState,
+  createClient,
+  type MatrixClient,
+  type SyncStateData,
+} from 'matrix-js-sdk';
 import { logger } from 'matrix-js-sdk/lib/logger';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
 import { bootstrapGuestClient } from './clientStart';
-import { appErrorMessage } from './errorMessages';
+import { appErrorMessage, EVICTION_MESSAGE } from './errorMessages';
+import { attachEvictionTriggers, shouldEvictOnSyncError } from './eviction';
 import type { JoinErrorCode, JoinResponse } from './join';
 import { JoinRequestError, joinByToken, parseTokenFromPath } from './join';
 import { appStore, useAppState } from './state';
@@ -24,9 +31,14 @@ export function App() {
     let cancelled = false;
     let syncTimeout: number | null = null;
     let client: MatrixClient | null = null;
-    let handleSync: ((syncState: SyncState) => void) | null = null;
+    let handleSync:
+      | ((syncState: SyncState, prevState: SyncState | null, data?: SyncStateData) => void)
+      | null = null;
+    let detachEvictionTriggers: (() => void) | null = null;
     let synced = false;
     let failed = false;
+    let evicted = false;
+    let stopped = false;
 
     const clearSyncTimeout = (): void => {
       if (syncTimeout !== null) {
@@ -72,9 +84,41 @@ export function App() {
       client = matrixClient;
       setClient(matrixClient);
 
-      const markSyncedWhenRoomAvailable = (syncState: SyncState) => {
+      const stopClient = (): void => {
+        if (stopped) {
+          return;
+        }
+        stopped = true;
+        matrixClient.stopClient();
+      };
+
+      const evict = (): void => {
+        if (cancelled || evicted) {
+          return;
+        }
+        evicted = true;
+        clearSyncTimeout();
+        stopClient();
+        // Clear the client reference and move to the terminal phase together
+        // so the lazy call component unmounts before its host can reconnect.
+        setClient(null);
+        appStore.setState({ phase: 'evicted' });
+      };
+
+      const markSyncedWhenRoomAvailable = (
+        syncState: SyncState,
+        _prevState: SyncState | null,
+        data?: SyncStateData,
+      ) => {
+        if (cancelled || evicted) {
+          return;
+        }
+        if (shouldEvictOnSyncError(syncState, data)) {
+          evict();
+          return;
+        }
         if (syncState === SyncState.Error) {
-          if (!synced && !cancelled) {
+          if (!synced) {
             failed = true;
             clearSyncTimeout();
             appStore.setState({ phase: 'join-error', code: 'client-start' });
@@ -93,6 +137,9 @@ export function App() {
       };
       handleSync = markSyncedWhenRoomAvailable;
       matrixClient.on(ClientEvent.Sync, markSyncedWhenRoomAvailable);
+      // Attach before startClient so no dead-token or membership event is
+      // missed between the initial sync and the UI hand-off.
+      detachEvictionTriggers = attachEvictionTriggers(matrixClient, evict);
 
       try {
         // Rust crypto must be initialized before startClient() so the guest
@@ -104,23 +151,23 @@ export function App() {
           'Could not start guest matrix client',
           error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error',
         );
-        if (!cancelled && !synced) {
+        if (!cancelled && !evicted && !synced) {
           clearSyncTimeout();
           appStore.setState({ phase: 'join-error', code: 'client-start' });
         }
         return;
       }
-      if (!cancelled && !synced && matrixClient.getRoom(join.room_id) !== null) {
+      if (!cancelled && !evicted && !synced && matrixClient.getRoom(join.room_id) !== null) {
         synced = true;
         clearSyncTimeout();
         appStore.setState({ phase: 'in-call', join, sync: 'synced' });
       }
       // Arm the sync deadline only once crypto bootstrap has finished so wasm
       // initialization does not consume the guest's sync window.
-      if (!cancelled && !synced && !failed) {
+      if (!cancelled && !evicted && !synced && !failed) {
         syncTimeout = window.setTimeout(() => {
           syncTimeout = null;
-          if (!cancelled && !synced && !failed) {
+          if (!cancelled && !evicted && !synced && !failed) {
             appStore.setState({ phase: 'join-error', code: 'sync-timeout' });
           }
         }, SYNC_TIMEOUT_MS);
@@ -136,7 +183,11 @@ export function App() {
         if (handleSync !== null) {
           client.off(ClientEvent.Sync, handleSync);
         }
-        client.stopClient();
+        detachEvictionTriggers?.();
+        if (!stopped) {
+          stopped = true;
+          client.stopClient();
+        }
       }
     };
   }, []);
@@ -157,6 +208,16 @@ export function App() {
           <p data-testid="join-error-message" data-error-code={state.code}>
             {appErrorMessage(state.code)}
           </p>
+        </section>
+      </main>
+    );
+  }
+
+  if (state.phase === 'evicted') {
+    return (
+      <main>
+        <section role="alert" data-testid="evicted">
+          <p data-testid="evicted-message">{EVICTION_MESSAGE}</p>
         </section>
       </main>
     );
