@@ -52,6 +52,16 @@ function ensureInitialized(config: ConfigOptions): Promise<void> {
   return initialization;
 }
 
+/**
+ * Warms the shared Element Call initialization while the entry form is shown.
+ * `initializeElementCall` only loads polyfills, sets SDK config, and boots
+ * i18next; it never requests media, so the guest's Join click stays the
+ * gesture that starts capture.
+ */
+export function warmElementCall(join: JoinResponse): Promise<void> {
+  return ensureInitialized(elementCallConfig(join));
+}
+
 export interface CallProps {
   client: MatrixClient;
   join: JoinResponse;

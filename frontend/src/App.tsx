@@ -8,6 +8,7 @@ import {
 import { logger } from 'matrix-js-sdk/lib/logger';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
+import { createOnceLoader } from './callLoader';
 import { bootstrapGuestClient } from './clientStart';
 import { EntryForm } from './EntryForm';
 import { appErrorMessage, EVICTION_MESSAGE } from './errorMessages';
@@ -18,7 +19,21 @@ import { appStore, useAppState } from './state';
 
 export const SYNC_TIMEOUT_MS = 30_000;
 
-const Call = lazy(() => import('./Call'));
+// The entry form warms this promise before the guest clicks Join, so the
+// post-click Suspense resolves without a cold fetch of the call chunk.
+const loadCall = createOnceLoader(() => import('./Call'));
+const Call = lazy(loadCall);
+
+function prefetchCall(join: JoinResponse): void {
+  void loadCall()
+    .then((module) => module.warmElementCall(join))
+    .catch((error: unknown) => {
+      logger.warn(
+        'Could not prefetch the call',
+        error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error',
+      );
+    });
+}
 
 function toJoinErrorCode(error: unknown): JoinErrorCode {
   return error instanceof JoinRequestError ? error.error.type : 'internal';
@@ -193,6 +208,20 @@ export function App() {
       }
     };
   }, []);
+
+  const entryJoin =
+    state.phase === 'in-call' &&
+    state.sync === 'synced' &&
+    client !== null &&
+    enteredClient !== client
+      ? state.join
+      : null;
+
+  useEffect(() => {
+    if (entryJoin !== null) {
+      prefetchCall(entryJoin);
+    }
+  }, [entryJoin]);
 
   if (state.phase === 'loading') {
     return (
